@@ -63,6 +63,10 @@ import { HostsPage } from "@/modules/hosts/HostsPage";
 import type { Host } from "@/modules/hosts/types";
 import { type AiCliStatus } from "@/modules/terminal/lib/aiCliStatus";
 import { useTerminalTitles } from "@/modules/terminal/lib/terminalTitles";
+import { sshForwardUrls } from "@/modules/terminal/lib/sshForwardUrls";
+import { useStore } from "zustand";
+import { sshLocalForwardLabel } from "@/modules/terminal/lib/sshUrlForwards";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { closeFloat, floatPane, pushBoardCards } from "./floatHost";
 import { useFloatStore } from "./floatStore";
 import type { FloatLeafParams } from "./floatProtocol";
@@ -628,6 +632,12 @@ function PaneLeafFrame({
   const isOver = drag.overLeafId === node.id && drag.sourceLeafId !== node.id && drag.edge !== null;
   const isSsh = node.leafKind === "terminal" && !!node.hostId;
   const sshStatus = isSsh ? sshStatuses?.get(node.id) : undefined;
+  const sshForward = useStore(sshForwardUrls, (s) =>
+    onlyHere && isSsh ? s.urls.get(node.id) : undefined,
+  );
+  const browserLabel = sshForward
+    ? sshLocalForwardLabel(sshForward.url)
+    : detectedBrowserUrl && `Open ${detectedBrowserUrl} in your browser`;
   // Program-set terminal title (OSC 2), e.g. a running agent's task. Appended to
   // the folder label so the pane header reads identically to the Workspaces
   // panel's terminal list for the same leaf.
@@ -756,14 +766,14 @@ function PaneLeafFrame({
             {node.leafKind === "editor" && node.dirty && (
               <span className="bg-foreground/60 size-1.5 shrink-0 rounded-full" />
             )}
-            {/* Everything this pane's *content* can do (view mode, wrap,
-                format), fenced off by a rule from the three
-                that act on the pane itself (float / theme / close).
-                `empty:hidden` retires the rule with the group: only some leaf
-                kinds fill it. Under ~17rem the label has
-                nothing left to give, so the whole group steps aside rather than
-                shove the close button off the frame. */}
-            <div className="border-border flex shrink-0 items-center gap-1 border-r pr-1 empty:hidden @max-[17rem]:hidden">
+            {/* The SSH globe is the only forward indicator. Its single button
+                fits on narrower panes than the editor group; leave room for Close. */}
+            <div
+              className={cn(
+                "border-border flex shrink-0 items-center gap-1 border-r pr-1 empty:hidden",
+                isSsh ? "@max-[10rem]:hidden" : "@max-[17rem]:hidden",
+              )}
+            >
               {/* Markdown source/preview toggle. Lives here rather than in the app
                 toolbar so it sits on the pane it acts on - with a split, the
                 toolbar version could only ever address the focused one. */}
@@ -825,20 +835,23 @@ function PaneLeafFrame({
                   </button>
                 </IconTooltip>
               )}
-              {/* Hand a detected local URL (a printed dev-server address, or a
-                running port found from the project's config) to the OS browser.
-                `detectedBrowserUrl` is already resolved against the active
-                leaf, so it rides the focused pane. */}
-              {onlyHere && detectedBrowserUrl && onOpenPreview && (
-                <IconTooltip label={`Open ${detectedBrowserUrl} in your browser`} side="bottom">
+              {onlyHere && browserLabel && (isSsh ? sshForward : onOpenPreview) && (
+                <IconTooltip label={<span className="min-w-0 wrap-anywhere">{browserLabel}</span>}>
                   <button
                     type="button"
-                    aria-label={`Open ${detectedBrowserUrl} in your browser`}
+                    aria-label={browserLabel}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onOpenPreview();
+                      if (isSsh) {
+                        // Recheck the live publication in case the shell ended before React painted.
+                        const live = sshForwardUrls.getState().urls.get(node.id);
+                        if (live && live === sshForward)
+                          void openUrl(live.url).catch(console.error);
+                      } else {
+                        onOpenPreview?.();
+                      }
                     }}
-                    className="text-muted-foreground/70 hover:bg-muted hover:text-foreground flex size-5 shrink-0 items-center justify-center rounded transition-colors"
+                    className="text-muted-foreground/70 hover:bg-muted hover:text-foreground focus-visible:ring-ring flex size-5 shrink-0 items-center justify-center rounded transition-colors focus-visible:ring-2"
                   >
                     <Globe size={12} strokeWidth={2} />
                   </button>

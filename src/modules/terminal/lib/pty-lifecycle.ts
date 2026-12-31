@@ -1,5 +1,4 @@
 import { openPty, reattachPty, type PtySession } from "./pty-bridge";
-import type { SshForwardHandle } from "@/modules/ssh/bridge";
 import { sessions, type Session } from "./sessionState";
 import {
   MIN_PTY_DIM,
@@ -15,7 +14,7 @@ import {
   readTerminalViewport,
 } from "./session-helpers";
 import { containsSchemeSeparator, findLocalUrl } from "./detectUrl";
-import { forwardDetectedUrl, openSshForSession, writeSshBanner } from "./ssh-session";
+import { openSshForSession } from "./ssh-session";
 import { useTerminalTitles } from "./terminalTitles";
 import { createWriteMeter } from "./writeMeter";
 
@@ -123,18 +122,15 @@ export function muteOsc52ForReplay(
   };
 }
 
-export function openPtyForSession(s: Session, cwd: string | undefined): Promise<PtySession> {
+export function openPtyForSession(s: Session, cwd: string | undefined): Promise<PtySession | null> {
+  s.sshUrlForwards?.release();
+  s.sshUrlForwards = null;
   // Capture spawn epoch. Late exit events for a superseded spawn bail before mutating newer state.
   s.ptySpawnEpoch += 1;
   const myEpoch = s.ptySpawnEpoch;
 
   // Fresh decoder per pty so partial UTF-8 from a prior shell doesn't leak.
   const urlDecoder = new TextDecoder("utf-8", { fatal: false });
-
-  // Auto-opened `ssh -L` tunnels for urls this shell printed, remote port ->
-  // in-flight forward handle. Scoped to the spawn on purpose: closed when
-  // this tab's shell ends, not when the (now possibly shared) session does.
-  const sshUrlForwards = new Map<number, Promise<SshForwardHandle>>();
 
   // Diagnostic counters for the live-PTY-but-empty-pane case. Toggle via TERVIA_DEBUG_PTY.
   const debug = isDebugPty();
@@ -204,30 +200,11 @@ export function openPtyForSession(s: Session, cwd: string | undefined): Promise<
     // the local end of the tunnel.
     if (containsSchemeSeparator(bytes)) {
       const url = findLocalUrl(urlDecoder.decode(bytes, { stream: true }));
-      if (url && url !== s.lastDetectedUrl) {
-        if (!s.hostId) {
-          s.lastDetectedUrl = url;
-          s.callbacks.onDetectedLocalUrl?.(url);
-        } else {
-          void forwardDetectedUrl(s, url, sshUrlForwards).then(
-            (local) => {
-              // Binding the tunnel is async, so re-check what the synchronous
-              // path above can take for granted: this pane may have been
-              // disposed or respawned while it was in flight.
-              if (!local || s.disposed || myEpoch !== s.ptySpawnEpoch) return;
-              // Only claim the url once it actually resolved, so a failed
-              // tunnel is retried the next time the server prints it rather
-              // than being swallowed by the dedupe.
-              s.lastDetectedUrl = url;
-              s.callbacks.onDetectedLocalUrl?.(local);
-            },
-            (e) =>
-              writeSshBanner(
-                s,
-                `\x1b[33m[tervia] could not forward ${url}: ${describeError(e)}\x1b[0m\r\n`,
-              ),
-          );
-        }
+      if (url && s.hostId) {
+        void s.sshUrlForwards?.announce(url);
+      } else if (url && url !== s.lastDetectedUrl) {
+        s.lastDetectedUrl = url;
+        s.callbacks.onDetectedLocalUrl?.(url);
       }
     }
   };
@@ -280,7 +257,7 @@ export function openPtyForSession(s: Session, cwd: string | undefined): Promise<
   // SSH leaf never is. Make the Hosts tab closable, or add a caller that does
   // not branch, and these two paths become live.
   if (s.hostId) {
-    return openSshForSession(s, s.hostId, spawnCols, spawnRows, onData, onExit, sshUrlForwards);
+    return openSshForSession(s, s.hostId, spawnCols, spawnRows, onData, onExit);
   }
 
   // Restore path: a saved daemon UUID exists. Try `reattachPty` first. Two
@@ -668,15 +645,12 @@ export async function retryPty(s: Session): Promise<void> {
     // Captured after the synchronous epoch bump so a later recovery won't be overwritten.
     myEpoch = s.ptySpawnEpoch;
     const pty = await promise;
-    if (s.disposed) {
-      void pty.close().catch(() => {});
-      return;
-    }
-    if (myEpoch !== s.ptySpawnEpoch) {
-      void pty.close().catch(() => {});
+    if (s.disposed || myEpoch !== s.ptySpawnEpoch) {
+      void pty?.close().catch(() => {});
       return;
     }
     s.ptyOpening = false;
+    if (!pty) return;
     s.pty = pty;
     flushPendingInput(s);
     s.ptySpawnedAt = Date.now();
@@ -713,7 +687,7 @@ export async function respawnSession(leafId: number, cwd?: string): Promise<void
   // Hold the flag so attachSession can't open a second PTY mid-await.
   s.ptyOpening = true;
   s.lastPtyError = null;
-  let pty: PtySession;
+  let pty: PtySession | null;
   let myEpoch = 0;
   try {
     const promise = openPtyForSession(s, cwd);
@@ -728,15 +702,12 @@ export async function respawnSession(leafId: number, cwd?: string): Promise<void
     writePtyError(s, msg);
     return;
   }
-  if (s.disposed) {
-    void pty.close().catch(() => {});
-    return;
-  }
-  if (myEpoch !== s.ptySpawnEpoch) {
-    void pty.close().catch(() => {});
+  if (s.disposed || myEpoch !== s.ptySpawnEpoch) {
+    void pty?.close().catch(() => {});
     return;
   }
   s.ptyOpening = false;
+  if (!pty) return;
   s.pty = pty;
   flushPendingInput(s);
   s.ptySpawnedAt = Date.now();

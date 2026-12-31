@@ -757,7 +757,8 @@ pub async fn connect(
         // channel's readiness itself and returns `None` until then, so no
         // readiness flag is tracked on our side.
         .with_static_channel(
-            DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+            DrdynvcClient::new()
+                .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
         );
     if input.clipboard != RdpClipboardMode::Off {
         // `attach_static_channel` rather than a second `with_static_channel`:

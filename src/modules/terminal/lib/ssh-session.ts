@@ -1,3 +1,4 @@
+import { toast } from "@/components/ui/toast";
 import { attachHostForwards } from "@/modules/forwards/autostart";
 import { listHosts, markConnected } from "@/modules/hosts/store";
 import { resolveJumpHops } from "@/modules/hosts/jumps";
@@ -7,7 +8,6 @@ import {
   closeSshForward,
   isHostKeyMismatchError,
   openSshForward,
-  type SshForwardHandle,
   type SshJumpHop,
 } from "@/modules/ssh/bridge";
 import { openShellForConnection } from "@/modules/ssh/tunnel";
@@ -18,7 +18,8 @@ import {
   markSshHop,
   type SshStatus,
 } from "@/modules/ssh/status";
-import { remotePortOf, toLocalUrl } from "./forwardUrl";
+import { setSshForwardUrl } from "./sshForwardUrls";
+import { createSshUrlForwards } from "./sshUrlForwards";
 import type { PtySession } from "./pty-bridge";
 import { sessions, type Session } from "./sessionState";
 import { describeError } from "./session-helpers";
@@ -54,10 +55,7 @@ const TERM_MODE_RESET =
   "\x1b[0m"; // reset SGR
 
 export function writeSshBanner(s: Session, text: string): void {
-  // Several callers are async continuations - a port forward resolving, a
-  // reconnect landing - so the pane can be gone by the time the banner is
-  // written, and xterm throws on a disposed terminal. Guarding here rather
-  // than at each callsite keeps the ones that already exist correct too.
+  // Async callers can outlive their pane, and xterm throws after disposal.
   if (s.disposed) return;
   const enc = new TextEncoder();
   s.term.write(enc.encode(text));
@@ -86,8 +84,8 @@ export async function openSshForSession(
   rows: number,
   onData: (bytes: Uint8Array) => void,
   onExit: (code: number) => void,
-  urlForwards: Map<number, Promise<SshForwardHandle>>,
-): Promise<PtySession> {
+): Promise<PtySession | null> {
+  const epoch = s.ptySpawnEpoch;
   // Look up connection metadata at open time so a RECONNECT that re-dials
   // picks up settings changes; a tab that JOINS a live session instead rides
   // whatever settings that session was originally dialled with. These
@@ -117,6 +115,7 @@ export async function openSshForSession(
     // open time so each reconnect re-reads the current chain + jump secrets.
     jumps = await resolveJumpHops(conn.proxyJumpId, conn.id, list);
   } catch (e) {
+    if (s.disposed || s.sshUserClose || epoch !== s.ptySpawnEpoch) return null;
     // Drop the previous attempt's route first. Reaching here means the chain
     // could not even be resolved (a jump host was deleted, or it is cyclic), so
     // the hops from last time no longer describe anything.
@@ -135,6 +134,8 @@ export async function openSshForSession(
     // construction never touches the wire.
     throw e instanceof SshLocalConnectError ? e : new SshLocalConnectError(message, { cause: e });
   }
+
+  if (s.disposed || s.sshUserClose || epoch !== s.ptySpawnEpoch) return null;
 
   // Rebuild the route for this attempt, so an edited chain is picked up on
   // reconnect. Null for a direct connection - see `buildSshRoute`. `conn` no
@@ -155,12 +156,6 @@ export async function openSshForSession(
   // `decideSshEnding` (module scope, above) - kept pure and separate from
   // these side effects so it stays unit-testable on its own.
   let terminated = false;
-  // This tab's release, run from both places it can end: `finishSsh` below
-  // (the session dropped, or an ending that closes the pane) and the
-  // adapter's `close` (user-initiated). One-shot via `tabReleased`, so firing
-  // both is harmless. It detaches this tab from `attachHostForwards` and
-  // closes this tab's own url tunnels - the shared session itself may now
-  // outlive the tab, riding whatever other tabs or forwards still hold it.
   const finishSsh = (ending: SshEnding) => {
     if (terminated) return;
     terminated = true;
@@ -168,7 +163,7 @@ export async function openSshForSession(
     // pane's forwards are exactly as dead as a live one's, and a release
     // under that guard would leak every entry for every tab the user closed.
     releaseTab();
-    if (s.disposed) return;
+    if (s.disposed || epoch !== s.ptySpawnEpoch) return;
     // SSH dropped. Reset the AI CLI detector so its state doesn't ghost into the next reconnect.
     s.aiCliDetector?.reset();
     // Clear terminal modes the dead program left enabled (mouse tracking, alt
@@ -220,28 +215,36 @@ export async function openSshForSession(
         );
         return;
       case "reconnect":
-        // Drop the live handle so attachSession/retrySsh treat the leaf as "needs spawn".
         s.pty = null;
         s.ptySpawnedAt = null;
+        // The dead shell's open reply must not hold the retry past its deadline.
+        s.ptyOpening = false;
         scheduleSshReconnect(s, decision.reason);
         return;
     }
   };
 
-  let resolvedSessionId: number | null = null;
+  // Closing the shell may leave the shared SSH session alive for other tabs
+  // or forwards. Release this tab's claims on both exit and explicit close.
+  const urlForwards = createSshUrlForwards({
+    open: (id, port) => openSshForward(id, 0, "127.0.0.1", port),
+    close: closeSshForward,
+    publish: (url) => setSshForwardUrl(s.leafId, url),
+    onBindFailure: (port, error) =>
+      toast(`Could not create a local forward for remote port ${port}: ${describeError(error)}`, {
+        variant: "warning",
+      }),
+  });
+  s.sshUrlForwards = urlForwards;
   let tabReleased = false;
   let detachForwards: (() => void) | null = null;
   const releaseTab = () => {
     if (tabReleased) return;
     tabReleased = true;
+    urlForwards.release();
+    if (s.sshUrlForwards === urlForwards) s.sshUrlForwards = null;
     detachForwards?.();
     detachForwards = null;
-    const sid = resolvedSessionId;
-    if (sid === null) return;
-    // This tab's url tunnels: the session may outlive the tab now.
-    for (const pending of urlForwards.values()) {
-      void pending.then((h) => closeSshForward(sid, h.boundPort, h.generation)).catch(() => {});
-    }
   };
 
   const claim = await openShellForConnection(hostId, {
@@ -269,9 +272,20 @@ export async function openSshForSession(
     },
     onData,
     onExit: (code, reason) => finishSsh(endingFromExitReason(reason, code)),
+  }).catch((error: unknown) => {
+    releaseTab();
+    if (terminated) return null; // The channel already handled this ending.
+    throw error;
   });
 
-  resolvedSessionId = claim.sessionId;
+  if (!claim) return null;
+  if (tabReleased || s.disposed || s.sshUserClose || epoch !== s.ptySpawnEpoch) {
+    releaseTab();
+    // The shell may have ended before its open reply. Do not install a dead PTY.
+    void claim.close().catch(() => {});
+    return null;
+  }
+  urlForwards.start(claim.sessionId);
   writeSshBanner(s, `\x1b[2m[tervia] server key ${claim.fingerprint}\x1b[0m\r\n`);
   void markConnected(hostId, claim.fingerprint).catch(() => {});
   s.sshReconnectAttempts = 0;
@@ -284,9 +298,7 @@ export async function openSshForSession(
   });
 
   // The FIRST tab on this session starts its `startWithHost` forwards; later
-  // tabs ride the forwards already up. A tab whose own teardown already ran
-  // while this dial was in flight (the pane closed mid-connect) must not
-  // attach forwards nothing will ever release.
+  // tabs ride the forwards already up.
   if (!tabReleased) {
     detachForwards = attachHostForwards(hostId, claim.sessionId, (text) => writeSshBanner(s, text));
   }
@@ -316,64 +328,6 @@ export async function openSshForSession(
       return claim.close();
     },
   };
-}
-
-/**
- * Turn a `localhost:PORT` URL printed by a REMOTE shell into one this machine
- * can actually open: bind a local port, tunnel it to that port as resolved on
- * the SERVER, and rewrite the URL's authority. Returns null when there is no
- * live session or the tunnel could not be bound, so the caller can leave the
- * pill unfired rather than offer a link to a dead (or worse, unrelated local)
- * port - the reason url detection was disabled for SSH leaves until now.
- *
- * The port is picked by the OS (`localPort` 0), not mirrored from the remote:
- * the remote's 5173 is very often busy on the developer's own machine too, and
- * quietly binding it would tunnel over their own dev server.
- *
- * `cache` is keyed by remote port and owned by the caller's pty spawn, which
- * is the exact lifetime of these forwards: `openSshForSession`'s `releaseTab`
- * closes each one when THIS TAB detaches - the shared session may now
- * outlive it - and a reconnect runs a fresh `openPtyForSession` with a fresh
- * cache. It holds the
- * in-flight PROMISE, not the resolved port, because a dev server prints its
- * banner in bursts: caching only the result would let a second announcement
- * arrive while the first bind was still in flight, miss the cache, and leave
- * two tunnels standing for one port. A failed bind drops out of the cache so
- * the next announcement retries rather than inheriting the failure forever.
- */
-export async function forwardDetectedUrl(
-  s: Session,
-  url: string,
-  cache: Map<number, Promise<SshForwardHandle>>,
-): Promise<string | null> {
-  // On an SSH leaf `pty` is the adapter returned by `openSshForSession`, whose
-  // `id` IS the ssh session id - not a local PTY handle. Only ever reached with
-  // `s.hostId` set, which is what makes that true. Null while a
-  // reconnect is still resolving, and the caller retries on the next print.
-  const sessionId = s.pty?.id;
-  if (sessionId === undefined) return null;
-  const remotePort = remotePortOf(url);
-  if (remotePort === null) return null;
-  let pending = cache.get(remotePort);
-  if (pending === undefined) {
-    // Always 127.0.0.1 as the tunnel's target: the url's host is whatever the
-    // server calls itself, and a server bound to 0.0.0.0 is on loopback too.
-    pending = openSshForward(sessionId, 0, "127.0.0.1", remotePort).then(
-      (handle) => {
-        writeSshBanner(
-          s,
-          `\x1b[2m[tervia] forwarding localhost:${handle.boundPort} -> remote localhost:${remotePort}\x1b[0m\r\n`,
-        );
-        return handle;
-      },
-      (e) => {
-        cache.delete(remotePort);
-        throw e;
-      },
-    );
-    cache.set(remotePort, pending);
-  }
-  return toLocalUrl(url, (await pending).boundPort);
 }
 
 /**
@@ -428,6 +382,10 @@ export function scheduleSshReconnect(s: Session, reason: string): void {
   }
   s.sshReconnectAttempts = attempt;
   const delay = RECONNECT_BACKOFF_MS[attempt - 1];
+  s.sshReconnectTimer = setTimeout(() => {
+    s.sshReconnectTimer = null;
+    void runSshReconnect(s);
+  }, delay);
   emitSshStatus(s, {
     kind: "reconnecting",
     attempt,
@@ -440,10 +398,6 @@ export function scheduleSshReconnect(s: Session, reason: string): void {
       delay / 1000,
     )}s (attempt ${attempt}/${MAX_SSH_RECONNECT_ATTEMPTS})…\x1b[0m\r\n`,
   );
-  s.sshReconnectTimer = setTimeout(() => {
-    s.sshReconnectTimer = null;
-    void runSshReconnect(s);
-  }, delay);
 }
 
 async function runSshReconnect(s: Session): Promise<void> {
@@ -454,20 +408,26 @@ async function runSshReconnect(s: Session): Promise<void> {
   s.ptyOpening = true;
   s.lastPtyError = null;
   s.term.options.disableStdin = false;
+  let epoch = s.ptySpawnEpoch;
   try {
-    const pty = await openPtyForSession(s, s.initialCwd);
-    s.ptyOpening = false;
-    if (s.disposed) {
-      void pty.close();
+    const opening = openPtyForSession(s, s.initialCwd);
+    epoch = s.ptySpawnEpoch;
+    const pty = await opening;
+    if (s.disposed || epoch !== s.ptySpawnEpoch) {
+      void pty?.close().catch(() => {});
       return;
     }
+    s.ptyOpening = false;
+    if (!pty) return;
     s.pty = pty;
     flushPendingInput(s);
     s.ptySpawnedAt = Date.now();
     // Only sync after the ResizeObserver is wired. Pre-fit defaults would push the wrong size.
     if (s.observer) syncPtySize(s);
   } catch (e) {
+    if (s.disposed || epoch !== s.ptySpawnEpoch) return;
     s.ptyOpening = false;
+    if (s.sshUserClose) return;
     const msg = describeError(e);
     console.error("ssh reconnect failed:", e);
     if (isHostKeyMismatchError(e)) {
@@ -514,6 +474,7 @@ export async function disconnectSsh(leafId: number): Promise<void> {
   if (!s) return;
   if (!s.hostId) return;
   s.sshUserClose = true;
+  s.sshUrlForwards?.release();
   if (s.sshReconnectTimer) {
     clearTimeout(s.sshReconnectTimer);
     s.sshReconnectTimer = null;

@@ -84,9 +84,7 @@ export function useActiveLeafSurface({
   );
 
   const detectedBrowserUrl = useMemo(() => {
-    // A url the focused terminal printed wins over the project's declared one:
-    // it is what the user is looking at right now, and on an SSH leaf it is the
-    // tunnelled address, which the config could not have known.
+    // A URL printed by the focused local terminal wins over the project's declared URL.
     const url = activeDetectedUrl ?? projectUrl;
     return isTerminalLike ? (url ?? null) : null;
   }, [isTerminalLike, activeDetectedUrl, projectUrl]);

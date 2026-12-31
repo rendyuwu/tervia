@@ -345,9 +345,7 @@ async function tick(): Promise<void> {
 
 /** The banners, written out by value rather than imported: a check that
  *  reached for the module's own template would pass with the template
- *  rewritten. `->` is ASCII deliberately - see `autostart.ts`'s note, and
- *  `forwardDetectedUrl`'s existing forward banner in
- *  `src/modules/terminal/lib/ssh-session.ts`. */
+ *  rewritten. `->` is ASCII deliberately, see the note in `autostart.ts`. */
 const forwardingBanner = (bound: number, target: string, name: string) =>
   `\x1b[2m[tervia] forwarding localhost:${bound} -> ${target} (${name})\x1b[0m\r\n`;
 const failedBanner = (name: string, message: string) =>
