@@ -228,6 +228,7 @@ export function ensureSession(
   term.loadAddon(new WebLinksAddon((_e, uri) => openUrl(uri).catch(console.error)));
 
   const session: Session = {
+    leafId,
     term,
     fitAddon,
     searchAddon,
@@ -264,6 +265,7 @@ export function ensureSession(
     noDataTimer: null,
     firstByteEpoch: 0,
     blankRepaintEpoch: 0,
+    sshUrlForwards: null,
     sshStatus: { kind: "idle" },
     sshRoute: null,
     sshUserClose: false,
@@ -557,7 +559,7 @@ export function attachSession(
   }
   refitSession(s);
 
-  if (!s.pty && !s.ptyOpening) {
+  if (!s.pty && !s.ptyOpening && !s.sshReconnectTimer) {
     s.ptyOpening = true;
     s.lastPtyError = null;
     // Same floor as openPtyForSession so post-spawn syncPtySize no-ops on first attach.
@@ -585,18 +587,15 @@ export function attachSession(
       .then((pty) => {
         if (debug) {
           console.info(
-            `[tervia-pty] spawn ok leaf=${leafId} ptyId=${pty.id} after ${Math.round(performance.now() - tAttach)}ms disposed=${s.disposed} stale=${myEpoch !== s.ptySpawnEpoch}`,
+            `[tervia-pty] spawn ok leaf=${leafId} ptyId=${pty?.id ?? "none"} after ${Math.round(performance.now() - tAttach)}ms disposed=${s.disposed} stale=${myEpoch !== s.ptySpawnEpoch}`,
           );
         }
-        if (s.disposed) {
-          void pty.close().catch(() => {});
-          return;
-        }
-        if (myEpoch !== s.ptySpawnEpoch) {
-          void pty.close().catch(() => {});
+        if (s.disposed || myEpoch !== s.ptySpawnEpoch) {
+          void pty?.close().catch(() => {});
           return;
         }
         s.ptyOpening = false;
+        if (!pty) return;
         s.pty = pty;
         // Flush any terminal replies (e.g. the DSR cursor-position report the
         // shell is blocking on) that xterm produced before the PTY went live.
@@ -611,8 +610,9 @@ export function attachSession(
         if (pty.sessionId) s.callbacks.onPtyId?.(pty.sessionId);
       })
       .catch((e) => {
-        if (myEpoch !== s.ptySpawnEpoch) return;
+        if (s.disposed || myEpoch !== s.ptySpawnEpoch) return;
         s.ptyOpening = false;
+        if (s.sshUserClose) return;
         const msg = describeError(e);
         console.error("openPty failed:", e);
         // SSH leaves use the backoff scheduler. Local PTY uses Enter-to-retry.
@@ -773,6 +773,7 @@ export function disposeSession(leafId: number): void {
   if (s.fitTimer) clearTimeout(s.fitTimer);
   if (s.ptyTimer) clearTimeout(s.ptyTimer);
   if (s.noDataTimer) clearTimeout(s.noDataTimer);
+  s.sshUrlForwards?.release();
   s.pty?.close();
   s.term.dispose();
   sessions.delete(leafId);

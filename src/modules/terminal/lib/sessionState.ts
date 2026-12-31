@@ -8,6 +8,7 @@ import type { SshRouteHop, SshStatus } from "@/modules/ssh/status";
 import type { AiCliDetector } from "./aiCliDetector";
 import type { AiCliStatus } from "./aiCliStatus";
 import type { TerminalPalette } from "@/modules/settings/terminalPalette";
+import type { createSshUrlForwards } from "./sshUrlForwards";
 
 export type Callbacks = {
   onSearchReady?: (addon: SearchAddon) => void;
@@ -32,6 +33,7 @@ export type Callbacks = {
 // Lives outside React so split/unsplit can re-parent the DOM without
 // disposing the term or PTY. Real disposal happens in `disposeSession`.
 export type Session = {
+  leafId: number;
   term: Terminal;
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
@@ -123,6 +125,7 @@ export type Session = {
    */
   placeholderShown: boolean;
   // SSH-only fields. Ignored on local PTY leaves.
+  sshUrlForwards: ReturnType<typeof createSshUrlForwards> | null;
   /** Latest emitted SSH status. */
   sshStatus: SshStatus;
   /**

@@ -86,6 +86,10 @@ the same change that lifts it.
 
 ## Forwards
 
+- **An automatic SSH URL forward confirms only the local bind.** Its browser
+  action does not imply that the service is reachable on the remote host.
+  `src/modules/terminal/lib/sshUrlForwards.ts` (`sshLocalForwardLabel`).
+  Changes when: the UI can report remote reachability separately from the bind.
 - **`-R`/`-D` rules do not autostart with their host.** `startWithHost`
   only dials a `-L` shape; `-R` needs a server bind and `-D` a SOCKS5
   listener, so both are skipped with a banner (still startable from Port

@@ -128,10 +128,7 @@ export const defaultAutostartDeps: AutostartDeps = {
   stillLive: () => true,
 };
 
-// The banners. `->` in ASCII and not `→`, matching `forwardDetectedUrl`'s
-// existing forward banner (`ssh-session.ts`): a terminal under a non-UTF-8
-// font renders the arrow as garbage. The PAGE's route uses `→` - two
-// surfaces, two correct answers.
+// Use an ASCII arrow in terminal banners so it renders with a non-UTF-8 font.
 //
 // The success line names `boundPort`, the port the open RESOLVED WITH, and
 // never `rule.localPort`: an auto rule asked for 0 and a pinned rule can be
