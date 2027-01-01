@@ -35,6 +35,8 @@
  * copies of one.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { markDirty } from "@/lib/dirtySink";
+import type { Provider } from "@/modules/assistant/bridge";
 
 import { releaseRule } from "@/modules/forwards/controller";
 import { listRules, upsertRule } from "@/modules/forwards/store";
@@ -91,6 +93,10 @@ import {
   type SealedBlob,
   type SecretRef,
 } from "./file";
+
+type Sealed = { blob: SealedBlob; assistant: Provider["protocol"] | null };
+type Opened = { handle: number; payload: string; hasAssistant: boolean };
+type Applied = { written: boolean[]; assistant: ImportResult["assistant"] };
 
 function reason(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -195,7 +201,14 @@ export function landedKey(group: BackupSecretGroup, id: string, field: string): 
  */
 export async function buildBackup(passphrase: string): Promise<{
   text: string;
-  counts: { hosts: number; groups: number; identities: number; keys: number; rules: number };
+  counts: {
+    hosts: number;
+    groups: number;
+    identities: number;
+    keys: number;
+    rules: number;
+    assistant: Provider["protocol"] | null;
+  };
 }> {
   if (!passphrase) throw new Error("A passphrase is required.");
   const [hosts, groups, identities, keys, rules] = await Promise.all([
@@ -205,15 +218,6 @@ export async function buildBackup(passphrase: string): Promise<{
     listKeys(),
     listRules(),
   ]);
-  if (
-    hosts.length === 0 &&
-    groups.length === 0 &&
-    identities.length === 0 &&
-    keys.length === 0 &&
-    rules.length === 0
-  ) {
-    throw new Error("There is nothing saved to export.");
-  }
 
   const refs: SecretRef[] = [
     ...hosts.flatMap(hostRefs),
@@ -221,7 +225,7 @@ export async function buildBackup(passphrase: string): Promise<{
     ...keys.flatMap(keyRefs),
   ];
 
-  const payload = await invoke<SealedBlob>("backup_seal_payload", {
+  const { blob, assistant } = await invoke<Sealed>("backup_seal_payload", {
     // The inventory only. Rust folds the credentials in under the group names in
     // SECRET_GROUPS and refuses to overwrite a key that is already here, so none
     // of these five lists can be replaced by a credential map.
@@ -230,11 +234,21 @@ export async function buildBackup(passphrase: string): Promise<{
     passphrase,
   });
 
+  if (
+    hosts.length === 0 &&
+    groups.length === 0 &&
+    identities.length === 0 &&
+    keys.length === 0 &&
+    rules.length === 0 &&
+    assistant === null
+  ) {
+    throw new Error("There is nothing saved to export.");
+  }
   const file: BackupFile = {
     kind: BACKUP_KIND,
     version: BACKUP_VERSION,
     exportedAt: Date.now(),
-    payload,
+    payload: blob,
   };
   return {
     text: JSON.stringify(file, null, 2),
@@ -244,6 +258,7 @@ export async function buildBackup(passphrase: string): Promise<{
       identities: identities.length,
       keys: keys.length,
       rules: rules.length,
+      assistant,
     },
   };
 }
@@ -338,6 +353,7 @@ export type ImportRuleCounts = {
 };
 
 export type ImportResult = {
+  assistant: Provider["protocol"] | "refused" | null;
   ssh: ImportCounts;
   rdp: ImportCounts;
   groups: ImportGroupCounts;
@@ -633,7 +649,7 @@ function keyRecord(key: VaultKey, stored: VaultKey | undefined, landedBody: bool
  * its `continue` before it can push a second time.
  */
 async function applyV3(payload: SealedBlob, passphrase: string): Promise<ImportResult> {
-  const opened = await invoke<{ handle: number; payload: string }>("backup_open_payload", {
+  const opened = await invoke<Opened>("backup_open_payload", {
     blob: payload,
     passphrase,
     groups: SECRET_GROUPS,
@@ -884,14 +900,18 @@ async function applyV3(payload: SealedBlob, passphrase: string): Promise<ImportR
       ...saved.filter((h) => !arrivedBound.has(h.id)).flatMap(hostRefs),
     ];
     let written: boolean[] = [];
+    let assistant: ImportResult["assistant"] = opened.hasAssistant ? "refused" : null;
     try {
-      // Skipped entirely when there is nothing to ask for, which is the whole
-      // file when every row is agent-auth or kept a vault binding.
-      if (refs.length > 0) {
-        written = await invoke<boolean[]>("backup_apply_secrets", {
+      if (refs.length > 0 || opened.hasAssistant) {
+        const applied = await invoke<Applied>("backup_apply_secrets", {
           handle: opened.handle,
           refs,
         });
+        written = applied.written;
+        if (applied.assistant === "openai" || applied.assistant === "anthropic") {
+          assistant = applied.assistant;
+          markDirty([{ kind: "assistant", id: "provider" }]);
+        }
       }
     } catch (e) {
       // Reported rather than rethrown: the records are already saved, so throwing
@@ -899,7 +919,12 @@ async function applyV3(payload: SealedBlob, passphrase: string): Promise<ImportR
       // flags stay false, which is the safe direction - an SSH host resolves by
       // auth mode and never reads one, and an RDP host refuses to connect until
       // the password is re-entered, rather than claiming one that is not there.
-      problems.push(`no stored credentials could be written to the keychain: ${reason(e)}`);
+      if (refs.length)
+        problems.push(
+          opened.hasAssistant
+            ? "No stored credentials could be written to the keychain."
+            : `no stored credentials could be written to the keychain: ${reason(e)}`,
+        );
     }
     // Which ACCOUNT each credential landed at. A short or missing array is
     // treated as "nothing written" rather than trusted by index, so a protocol
@@ -987,6 +1012,7 @@ async function applyV3(payload: SealedBlob, passphrase: string): Promise<ImportR
       identities,
       keys,
       rules,
+      assistant,
       skipped: parsed.skipped,
       protocolConflicts: kinds.conflicts,
       vaultBindingsDropped: bound.dropped,

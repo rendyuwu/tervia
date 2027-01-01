@@ -1,5 +1,6 @@
 pub mod aesgcm;
 pub mod appimage;
+pub mod assistant;
 pub mod backup;
 pub mod cli;
 pub mod cli_paint;
@@ -17,4 +18,5 @@ pub mod rdp;
 pub mod secrets;
 pub mod shell;
 pub mod ssh;
+mod strict_json;
 pub mod sync;

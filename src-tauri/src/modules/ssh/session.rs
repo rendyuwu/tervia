@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 use super::sftp::open_sftp_on_handle;
 use super::{SshOpenInput, SshSecrets};
+use crate::modules::assistant;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -452,6 +453,7 @@ impl Handler for HostKeyVerifier {
 /// carries any number of them; each ends on its own, and closing one leaves the
 /// session and every other shell up.
 pub struct SshShell {
+    binding: Option<(u64, u64, uuid::Uuid)>,
     /// Write half of the shell channel. Methods take `&self`, so writes from
     /// concurrent commands proceed without locking against the read pump.
     /// Earlier versions shared the whole Channel<Msg> behind a Mutex, which
@@ -488,7 +490,7 @@ pub struct SshSession {
     /// Underlying client handle. Kept alive so the TCP connection stays up;
     /// dropping it drops the SSH session. `pub(super)` so the sibling `sftp`
     /// module can open new subsystem channels on it.
-    pub(super) handle: Mutex<Option<Handle<HostKeyVerifier>>>,
+    pub(super) handle: Mutex<Option<Arc<Handle<HostKeyVerifier>>>>,
     /// Jump-host handles for a ProxyJump chain, in connect order (entry first).
     /// Retained for the session's whole life: each tunnel rides on the hop
     /// before it, so dropping a jump handle collapses every hop above it
@@ -525,10 +527,18 @@ pub struct SshSession {
     /// from `SshState.sessions`. `std::sync::Mutex` so the take is sync-cheap.
     ended: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
     /// SHA256 fingerprint the target presented; `ssh_open` returns it.
-    pub(super) fingerprint: String,
+    pub(crate) fingerprint: String,
     /// Remote endpoint, surfaced by `ssh_list_sessions`.
-    host: String,
-    user: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedShell {
+    pub shell_id: u32,
+    pub binding: Option<uuid::Uuid>,
 }
 
 /// Mint the next generation for a forward on one session. Monotonic, and never
@@ -585,6 +595,29 @@ async fn abort_forward(
 }
 
 impl SshShell {
+    pub(crate) fn matches(&self, document: u64, leaf: u64, token: uuid::Uuid) -> bool {
+        self.binding == Some((document, leaf, token)) && self.alive.load(Ordering::Acquire)
+    }
+
+    fn revoke(&self) {
+        assistant::revoke_shell(self.binding, &self.alive);
+    }
+
+    pub(crate) fn assistant_snapshot(&self) -> Option<super::jobs::Stream> {
+        let ring = self.mirror_ring.lock().ok()?;
+        let start = ring.len().saturating_sub(16 * 1024);
+        let bytes = ring.range(start..).copied().collect::<Vec<_>>();
+        let head = String::from_utf8_lossy(&bytes)
+            .chars()
+            .flat_map(char::escape_default)
+            .collect();
+        Some(super::jobs::Stream {
+            head,
+            tail: String::new(),
+            truncated: start != 0,
+        })
+    }
+
     pub async fn write(&self, data: &[u8]) -> Result<(), String> {
         self.write_half.data(data).await.map_err(|e| e.to_string())
     }
@@ -666,16 +699,23 @@ impl SshSession {
         self.shells.lock().ok()?.get(&shell_id).cloned()
     }
 
+    pub(super) fn revoke_shells(&self) {
+        if let Ok(shells) = self.shells.lock() {
+            for shell in shells.values() {
+                shell.revoke();
+            }
+        }
+    }
+
     /// Close one shell, leaving the session and every other shell up. `false`
     /// when `shell_id` names no live shell - it already ended, or was closed.
     pub async fn close_shell(&self, shell_id: u32) -> bool {
         // Removed under the lock, closed outside it: a std guard must not be
         // held across an await.
-        let shell = self
-            .shells
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(&shell_id));
+        let shell = self.shells.lock().ok().and_then(|mut m| {
+            m.get(&shell_id)?.revoke();
+            m.remove(&shell_id)
+        });
         let Some(shell) = shell else {
             return false;
         };
@@ -714,7 +754,8 @@ impl SshSession {
         cols: u16,
         rows: u16,
         on_event: IpcChannel<SshEvent>,
-    ) -> Result<u32, String> {
+        scope: Option<(u64, u64)>,
+    ) -> Result<OpenedShell, String> {
         // Hold the handle lock only across the channel open, exactly like
         // `exec_capture`. Authentication already succeeded; a channel that will
         // not open now is the transport or a server limit, and may well open on
@@ -783,7 +824,9 @@ impl SshSession {
         // Split so the pump task owns the read half exclusively and the
         // SshShell owns the write half. No shared lock, no deadlock.
         let (mut read_half, write_half) = channel.split();
+        let binding = scope.map(|(doc, leaf)| (doc, leaf, uuid::Uuid::new_v4()));
         let shell = Arc::new(SshShell {
+            binding,
             write_half,
             pump: std::sync::Mutex::new(None),
             dims: std::sync::Mutex::new((cols, rows)),
@@ -803,7 +846,10 @@ impl SshSession {
         }
         if !interactive {
             // The read half drops here: a shell-less channel is never pumped.
-            return Ok(shell_id);
+            return Ok(OpenedShell {
+                shell_id,
+                binding: None,
+            });
         }
 
         // Mirror infrastructure shared with the pump: extra sinks (remote-access
@@ -816,7 +862,11 @@ impl SshSession {
         // so a strong ref would keep a closed session alive.
         let weak = Arc::downgrade(self);
 
+        // The request futures only enqueue. Both server replies must succeed.
+        let (ready, ack) = oneshot::channel();
         let pump = tokio::spawn(async move {
+            let mut ready = Some(ready);
+            let mut pty_ok = false;
             // Fan an event to every extra mirror sink, pruning any whose channel has
             // closed (the browser / bridge went away). Without this, dead sinks
             // accumulate across reconnects and the pump wastes a clone + send on
@@ -840,6 +890,15 @@ impl SshSession {
             let mut exit_signal: Option<(String, bool)> = None;
             while let Some(msg) = read_half.wait().await {
                 match msg {
+                    ChannelMsg::Success if !pty_ok => pty_ok = true,
+                    ChannelMsg::Success => {
+                        if let Some(tx) = ready.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    ChannelMsg::Failure => {
+                        ready.take();
+                    }
                     ChannelMsg::Data { ref data } => {
                         if let Ok(mut r) = pump_ring.lock() {
                             r.extend(data.iter().copied());
@@ -850,14 +909,18 @@ impl SshSession {
                         let ev = SshEvent::Data {
                             data: B64.encode(data),
                         };
-                        let _ = on_event.send(ev.clone());
+                        if on_event.send(ev.clone()).is_err() {
+                            assistant::revoke_shell(binding, &pump_alive);
+                        }
                         fan(&ev);
                     }
                     ChannelMsg::ExtendedData { ref data, ext: 1 } => {
                         let ev = SshEvent::Stderr {
                             data: B64.encode(data),
                         };
-                        let _ = on_event.send(ev.clone());
+                        if on_event.send(ev.clone()).is_err() {
+                            assistant::revoke_shell(binding, &pump_alive);
+                        }
                         fan(&ev);
                     }
                     ChannelMsg::ExitStatus {
@@ -884,7 +947,7 @@ impl SshSession {
             // Close, or wait() returning None for a peer that hung up without
             // one. Either way the channel is over: report how, then drop this
             // shell from its session.
-            pump_alive.store(false, Ordering::Release);
+            assistant::revoke_shell(binding, &pump_alive);
             let ev = build_exit_event(exit_status, exit_signal);
             let _ = on_event.send(ev.clone());
             fan(&ev);
@@ -897,10 +960,23 @@ impl SshSession {
         if let Ok(mut p) = shell.pump.lock() {
             *p = Some(pump);
         }
-        Ok(shell_id)
+        let token = match binding {
+            Some((_, _, id))
+                if matches!(tokio::time::timeout(CONNECT_TIMEOUT, ack).await, Ok(Ok(())))
+                    && shell.alive.load(Ordering::Acquire) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        Ok(OpenedShell {
+            shell_id,
+            binding: token,
+        })
     }
 
     pub async fn close(self: Arc<Self>) {
+        self.revoke_shells();
         // Collected first: `ssh_close` awaits this inside a Tauri command, so
         // the std guard must not be held across the closes below.
         if let Ok(mut stream) = self.resource_stream.lock() {
@@ -1223,6 +1299,23 @@ impl SshSession {
         Ok(sftp)
     }
 
+    pub(super) async fn open_channel(
+        &self,
+        timeout: Duration,
+        open_context: &str,
+    ) -> Result<russh::Channel<Msg>, String> {
+        let handle = self
+            .handle
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "ssh session is closed".to_string())?;
+        tokio::time::timeout(timeout, handle.channel_open_session())
+            .await
+            .map_err(|_| format!("ssh: {open_context} timed out after {}s", timeout.as_secs()))?
+            .map_err(|e| format!("ssh: {open_context}: {e}"))
+    }
+
     /// Open a session channel and request remote command execution, with
     /// bounded channel-open and exec-request deadlines.
     async fn open_exec_channel(
@@ -1232,20 +1325,7 @@ impl SshSession {
         open_context: &str,
         exec_context: &str,
     ) -> Result<russh::Channel<Msg>, String> {
-        // Hold the handle lock only across the channel open, exactly like
-        // `open_sftp_on_handle`. Keeping it for the whole command would park
-        // `ssh_close` (the other holder) behind a poll for up to the deadline,
-        // so closing an SSH tab could hang for seconds.
-        let channel = {
-            let handle_guard = self.handle.lock().await;
-            let handle = handle_guard
-                .as_ref()
-                .ok_or_else(|| "ssh session is closed".to_string())?;
-            tokio::time::timeout(timeout, handle.channel_open_session())
-                .await
-                .map_err(|_| format!("ssh: {open_context} timed out after {}s", timeout.as_secs()))?
-                .map_err(|e| format!("ssh: {open_context}: {e}"))?
-        };
+        let channel = self.open_channel(timeout, open_context).await?;
         tokio::time::timeout(timeout, channel.exec(true, cmd))
             .await
             .map_err(|_| format!("ssh: {exec_context} timed out after {}s", timeout.as_secs()))?
@@ -2340,7 +2420,7 @@ pub async fn connect(
         shell_seq: AtomicU32::new(1),
         resource_stream: std::sync::Mutex::new(None),
         resource_stream_seq: AtomicU32::new(1),
-        handle: Mutex::new(Some(handle)),
+        handle: Mutex::new(Some(Arc::new(handle))),
         jump_handles: Mutex::new(jump_handles),
         sftp: Mutex::new(None),
         forwards: Mutex::new(HashMap::new()),
@@ -2349,6 +2429,7 @@ pub async fn connect(
         ended: std::sync::Mutex::new(Some(end_rx)),
         fingerprint,
         host: input.host,
+        port: input.port,
         user: input.user,
     }))
 }
@@ -4159,6 +4240,151 @@ mod remote_dynamic_forward_tests {
         port
     }
 
+    #[test]
+    #[ignore = "needs /usr/sbin/sshd"]
+    fn assistant_live_jobs() {
+        use crate::modules::ssh::jobs::{self, State, Stop};
+        use std::sync::Mutex as Gate;
+        let sshd = TestSshd::start().expect("disposable sshd");
+        let (input, secrets) = connect_input(&sshd);
+        it_runtime().block_on(async move {
+            let s = connect(input, secrets, IpcChannel::new(|_| Ok(())))
+                .await
+                .unwrap();
+            let gate = Gate::new(true);
+            let (stop, rx) = watch::channel(false);
+            let run = |cmd: &'static str, cwd: Option<&'static str>| {
+                jobs::run(
+                    &s,
+                    jobs::Request {
+                        id: uuid::Uuid::new_v4(),
+                        command: cmd,
+                        cwd,
+                    },
+                    &gate,
+                    |_| true,
+                    |_| {},
+                    rx.clone(),
+                    |_| {},
+                )
+            };
+            let result = run("printf out; printf err >&2; exit 3", Some("/tmp"))
+                .await
+                .unwrap();
+            assert_eq!(result.exit_code, Some(3));
+            assert_eq!(result.stdout.head, "out");
+            assert_eq!(result.stderr.head, "err");
+            assert_eq!(result.cwd.as_deref(), Some("/tmp"));
+            assert_eq!(run("cd /", None).await.unwrap().cwd.as_deref(), Some("/"));
+            let failed = run("printf forbidden", Some("/no-such-dir-tervia"))
+                .await
+                .unwrap();
+            assert!(failed.stdout.head.is_empty() && failed.exit_code.is_some_and(|v| v != 0));
+            let mut held = Vec::new();
+            for _ in 0..10 {
+                held.push(
+                    s.open_channel(Duration::from_secs(5), "hold")
+                        .await
+                        .unwrap(),
+                );
+            }
+            assert!(run("true", None).await.is_err());
+            for mut ch in held {
+                ch.close().await.unwrap();
+                while let Some(msg) = ch.wait().await {
+                    if matches!(msg, ChannelMsg::Close) {
+                        break;
+                    }
+                }
+            }
+            let (progress, mut updates) = tokio::sync::mpsc::channel(1);
+            let id = uuid::Uuid::new_v4();
+            let slow = jobs::run(
+                &s,
+                jobs::Request {
+                    id,
+                    command: "printf waiting; sleep 12; printf done",
+                    cwd: None,
+                },
+                &gate,
+                |_| true,
+                |_| {},
+                rx.clone(),
+                |j| progress.try_send(j).unwrap(),
+            );
+            let observe = async {
+                assert_eq!(s.exec_capture("printf git").await.unwrap(), "git");
+                let (cancel, watch) = watch::channel(false);
+                let mut sample = Vec::new();
+                s.exec_stream("printf monitor; sleep 1", watch, |bytes| {
+                    sample.extend_from_slice(bytes);
+                    if sample == b"monitor" {
+                        cancel.send(true).unwrap();
+                    }
+                    Ok(true)
+                })
+                .await
+                .unwrap();
+                assert_eq!(sample, b"monitor");
+                let j = tokio::time::timeout(Duration::from_secs(15), updates.recv())
+                    .await
+                    .expect("progress")
+                    .unwrap();
+                assert_eq!(j.job_id, id);
+                assert_eq!(j.stdout.head, "waiting");
+                assert_eq!(j.state, State::Running);
+            };
+            let (result, ()) = tokio::join!(slow, observe);
+            assert_eq!(result.unwrap().stdout.head, "waitingdone");
+            let kill = run("sleep 15 & printf '%s %s' $$ $!; wait", None);
+            let request = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                stop.send(true).unwrap();
+            };
+            let (result, ()) = tokio::join!(kill, request);
+            let result = result.unwrap();
+            assert_eq!(result.signal.as_deref(), Some("KILL"));
+            let pids = result
+                .stdout
+                .head
+                .split_whitespace()
+                .map(|s| s.parse::<u32>().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(pids.len(), 2);
+            for pid in pids {
+                assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+            }
+            assert_eq!(result.stop, Stop::Confirmed);
+            s.close().await;
+        });
+    }
+
+    #[test]
+    #[ignore = "needs /usr/sbin/sshd"]
+    fn assistant_live_binding() {
+        let sshd = TestSshd::start().expect("disposable sshd");
+        let (input, secrets) = connect_input(&sshd);
+        it_runtime().block_on(async move {
+            let session = connect(input, secrets, IpcChannel::new(|_| Ok(())))
+                .await
+                .unwrap();
+            assert_eq!(session.port, sshd.port);
+            let opened = session
+                .open_shell(80, 24, IpcChannel::new(|_| Ok(())), Some((1, 2)))
+                .await
+                .unwrap();
+            let token = opened.binding.unwrap();
+            let shell = session.shell(opened.shell_id).unwrap();
+            assert!(shell.matches(1, 2, token));
+            assert!(!shell.matches(1, 3, token));
+            assert!(!shell.matches(2, 2, token));
+            assert!(!shell.matches(1, 2, uuid::Uuid::new_v4()));
+            session.close_shell(opened.shell_id).await;
+            assert!(!shell.matches(1, 2, token));
+            session.close().await;
+        });
+    }
+
     /// `-R`: a connection to the SERVER's own new listener reaches a local
     /// echo server, proving `tcpip_forward` bound it and
     /// `server_channel_open_forwarded_tcpip` routed the accepted channel to
@@ -4312,13 +4538,15 @@ mod remote_dynamic_forward_tests {
             let (a_tx, a_rx) = std::sync::mpsc::channel();
             let (b_tx, b_rx) = std::sync::mpsc::channel();
             let a = session
-                .open_shell(80, 24, recording(a_tx))
+                .open_shell(80, 24, recording(a_tx), None)
                 .await
-                .expect("open shell a");
+                .expect("open shell a")
+                .shell_id;
             let b = session
-                .open_shell(80, 24, recording(b_tx))
+                .open_shell(80, 24, recording(b_tx), None)
                 .await
-                .expect("open shell b");
+                .expect("open shell b")
+                .shell_id;
             assert_ne!(a, b, "each shell gets its own id");
 
             // `$((6*7))` so the typed command's own echo cannot match.
@@ -4381,9 +4609,10 @@ mod remote_dynamic_forward_tests {
             let ended = session.take_ended_signal().expect("end signal taken once");
             let (tx, rx) = std::sync::mpsc::channel();
             let shell = session
-                .open_shell(80, 24, recording(tx))
+                .open_shell(80, 24, recording(tx), None)
                 .await
-                .expect("open shell");
+                .expect("open shell")
+                .shell_id;
 
             session
                 .shell(shell)

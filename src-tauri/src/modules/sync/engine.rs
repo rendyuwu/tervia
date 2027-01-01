@@ -18,9 +18,14 @@
 //! NO STATUS EITHER. The pending count and the quarantine list are returned,
 //! never stored: the window that renders them is not the window that pulls.
 
+mod assistant;
+mod settings;
+use crate::modules::assistant::now_ms;
+use settings::Remote;
+pub(crate) use settings::{settings_path, SETTINGS_FILE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -192,6 +197,7 @@ pub struct Quarantined {
 #[serde(rename_all = "camelCase")]
 pub struct PullReport {
     pub records: Vec<Reconciled>,
+    pub assistant_owed: bool,
     /// `kind:id` to etag, for every remote object this pull read or skipped.
     ///
     /// An object that quarantined is NOT in here, so the next pull reads it
@@ -242,9 +248,13 @@ pub struct PushReport {
 fn open_envelope(keys: &SyncKeys, bytes: &[u8]) -> Result<Envelope, String> {
     let sealed: SealedRecord = serde_json::from_slice(bytes)
         .map_err(|_| "sync: the object is not a sealed record".to_string())?;
-    let plain = open_record(keys, sealed)?;
-    serde_json::from_str(&plain)
-        .map_err(|_| "sync: the sealed record is not an envelope".to_string())
+    let plain = zeroize::Zeroizing::new(open_record(keys, sealed)?);
+    let invalid = "sync: the sealed record is not an envelope";
+    let raw = crate::modules::strict_json::parse(plain.as_bytes()).map_err(|_| invalid)?;
+    if raw["kind"] == "assistant" || raw.get("assistantKey").is_some() {
+        return assistant::decode(raw);
+    }
+    serde_json::from_value(raw).map_err(|_| invalid.to_string())
 }
 
 /// Seal one envelope, stripping the device-local fields on the way out.
@@ -259,8 +269,13 @@ fn open_envelope(keys: &SyncKeys, bytes: &[u8]) -> Result<Envelope, String> {
 fn seal_envelope(keys: &SyncKeys, envelope: &Envelope) -> Result<Vec<u8>, String> {
     let mut envelope = envelope.clone();
     strip_device_local(&mut envelope.record);
-    let plain = serde_json::to_string(&envelope)
-        .map_err(|_| "sync: the envelope could not be serialized".to_string())?;
+    let plain = if envelope.kind == "assistant" {
+        assistant::encode(envelope)?
+    } else {
+        serde_json::to_string(&envelope)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| "sync: the envelope could not be serialized".to_string())?
+    };
     let sealed = seal_record(keys, &plain)?;
     serde_json::to_vec(&sealed).map_err(|_| "sync: the sealed record could not be written".into())
 }
@@ -279,7 +294,7 @@ fn seal_envelope(keys: &SyncKeys, envelope: &Envelope) -> Result<Vec<u8>, String
 /// `etags` is what the previous pull returned, minus anything the apply
 /// refused.
 #[allow(clippy::too_many_arguments)]
-pub async fn pull(
+async fn pull(
     provider: &dyn SyncProvider,
     keys: &SyncKeys,
     prefix: &str,
@@ -287,7 +302,10 @@ pub async fn pull(
     locals: Vec<Envelope>,
     etags: BTreeMap<String, String>,
     now: u64,
+    assistant: Option<&mut assistant::Reconcile>,
 ) -> Result<PullReport, ProviderError> {
+    let reserved = assistant::name(keys);
+    let mut refused = false;
     let entries = provider.list(&object_prefix(prefix)).await?;
 
     // Lifts the stale rule at the bottom of this function - see
@@ -310,6 +328,14 @@ pub async fn pull(
 
     for entry in entries {
         let name = name_of(&entry.key).to_string();
+        let is_provider = name == reserved;
+        if is_provider
+            && assistant
+                .as_ref()
+                .is_none_or(|slot| !slot.transfer.active())
+        {
+            continue;
+        }
 
         // THE PRUNE, step one: candidates come off the LISTING, outside the
         // etag skip below. `Entry::modified_at` is the remote's own stamp and
@@ -321,7 +347,7 @@ pub async fn pull(
             .modified_at
             .is_some_and(|m| now.saturating_sub(m) >= TOMBSTONE_TTL_MS);
 
-        if !candidate {
+        if !candidate && !is_provider {
             if let Some(known) = named.get(&name) {
                 if etags.get(known) == Some(&entry.etag) {
                     skipped.insert(known.clone());
@@ -334,12 +360,30 @@ pub async fn pull(
         // Step two: a candidate is fetched whether or not its etag moved,
         // because reading `Envelope::device` is the only way to answer step
         // three. By definition these are a handful.
-        let Some(object) = provider.get(&entry.key).await? else {
-            // Raced a delete by another device. Nothing to reconcile.
-            continue;
+        let object = match provider.get(&entry.key).await {
+            Ok(Some(object)) => object,
+            Ok(None) => continue,
+            Err(_) if is_provider => {
+                refused = true;
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         let envelope = match open_envelope(keys, &object.bytes) {
-            Ok(envelope) => envelope,
+            Ok(e)
+                if (e.kind == "assistant") == is_provider
+                    && (!is_provider || entry.key == object_key(prefix, &reserved)) =>
+            {
+                e
+            }
+            Ok(_) => {
+                refused = true;
+                continue;
+            }
+            Err(_) if is_provider => {
+                refused = true;
+                continue;
+            }
             Err(reason) => {
                 report.quarantined.push(Quarantined { name, reason });
                 continue;
@@ -391,14 +435,25 @@ pub async fn pull(
         let expired = envelope
             .updated_at
             .is_some_and(|u| now.saturating_sub(u) >= TOMBSTONE_TTL_MS);
-        if candidate && envelope.deleted && expired {
+        if (candidate || is_provider) && envelope.deleted && expired {
             // A REFUSED DELETE IS NOT A FAILED PULL. A bucket with read-only
             // credentials, an object lock or a lifecycle policy refuses every
             // one of these, and propagating that would make the FIRST expired
             // tombstone abort the whole reconcile - no landings, no pushes,
             // forever, over an object whose only cost is the bytes it occupies.
-            if envelope.device == device && provider.delete(&entry.key).await.is_ok() {
-                report.pruned += 1;
+            if candidate && envelope.device == device {
+                let _write = if is_provider {
+                    let Some(permit) = assistant.as_ref().and_then(|slot| slot.transfer.admit())
+                    else {
+                        continue;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
+                if provider.delete(&entry.key).await.is_ok() {
+                    report.pruned += 1;
+                }
             }
             // SKIPPED EITHER WAY, and that is not tidiness. An expired
             // tombstone is older than the window every device filters reads by,
@@ -425,6 +480,19 @@ pub async fn pull(
         .map(|e| (slot(&e.kind, &e.id), e))
         .collect();
 
+    if let Some(slot) = assistant {
+        let remote = remotes.remove(assistant::SLOT);
+        if !slot.transfer.active() {
+            seen.remove(assistant::SLOT);
+        } else if refused
+            || slot
+                .resolve(remote, &mut report, remote_is_empty, now)
+                .is_err()
+        {
+            seen.remove(assistant::SLOT);
+            assistant::refuse(&mut report, keys);
+        }
+    }
     for (key, remote) in remotes {
         let (kind, id) = (remote.kind.clone(), remote.id.clone());
         let Some(local) = mine.remove(&key) else {
@@ -577,6 +645,9 @@ async fn retry_merged(
         return provider.put(object, bytes, None).await;
     };
     let remote = open_envelope(keys, &current.bytes).map_err(ProviderError::Malformed)?;
+    if remote.kind == "assistant" {
+        return Err(ProviderError::Malformed(assistant::REFUSED.into()));
+    }
     let winner = merge(envelope, &remote)
         .map_err(|e| ProviderError::Malformed(format!("sync: the two copies disagree ({e:?})")))?
         .envelope;
@@ -593,8 +664,7 @@ async fn retry_merged(
 // The purge
 // ---------------------------------------------------------------------------
 
-/// Rewrite every remote object that carries a private key body so that it no
-/// longer does, and answer with how many were rewritten.
+/// Strip private key bodies, delete the complete provider object and count both.
 ///
 /// What a user asking to stop carrying secrets actually means. Turning the
 /// carry toggle off only stops this device publishing new bodies; every body
@@ -602,7 +672,7 @@ async fn retry_merged(
 /// the objects are opaque from outside so nothing else can tell which ones
 /// those are.
 ///
-/// REWRITTEN RATHER THAN DELETED. The object also holds the record, which every
+/// Vault keys are rewritten rather than deleted. The object also holds the record, which every
 /// other device still wants; deleting it would publish a disappearance that the
 /// pull reads as `LocalOnly` on every other device and re-pushes straight back,
 /// body and all.
@@ -617,6 +687,7 @@ pub async fn purge_secrets(
 ) -> Result<usize, ProviderError> {
     let cas = provider.capabilities().cas;
     let mut purged = 0;
+    let reserved = object_key(prefix, &assistant::name(keys));
     for entry in provider.list(&object_prefix(prefix)).await? {
         let Some(object) = provider.get(&entry.key).await? else {
             // Raced a delete by another device. Nothing left to strip.
@@ -627,8 +698,19 @@ pub async fn purge_secrets(
         // keyfile does not open, must not leave every body after it in the
         // listing on the remote.
         let Ok(mut envelope) = open_envelope(keys, &object.bytes) else {
+            if entry.key == reserved {
+                return Err(ProviderError::Malformed(assistant::REFUSED.into()));
+            }
             continue;
         };
+        if entry.key == reserved || envelope.kind == "assistant" {
+            if entry.key != reserved || envelope.kind != "assistant" {
+                return Err(ProviderError::Malformed(assistant::REFUSED.into()));
+            }
+            provider.delete(&entry.key).await?;
+            purged += 1;
+            continue;
+        }
         if envelope.secrets.is_none() {
             continue;
         }
@@ -670,8 +752,34 @@ pub async fn purge_secrets(
 pub struct SyncSession {
     pub keys: Arc<SyncKeys>,
     pub provider: Arc<dyn SyncProvider>,
-    pub prefix: String,
+    remote: Remote,
     pub device: String,
+    transfer: Arc<Transfer>,
+}
+
+// A receiver lives through one admitted mutation. Revocation closes admission
+// before purge waits for those receivers, never for a pending GET.
+struct Transfer(Mutex<Option<watch::Sender<()>>>);
+
+impl Transfer {
+    fn active(&self) -> bool {
+        self.0.lock().is_ok_and(|sender| sender.is_some())
+    }
+    fn admit(&self) -> Option<watch::Receiver<()>> {
+        Some(self.0.lock().ok()?.as_ref()?.subscribe())
+    }
+    fn revoke(&self) {
+        if let Ok(mut sender) = self.0.lock() {
+            *sender = None;
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for Transfer {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Default::default())))
+    }
 }
 
 /// The configuration the commands below run against, or none.
@@ -680,9 +788,12 @@ pub struct SyncSession {
 /// and the process losing it is the whole of "sync is off" - there is no file
 /// here holding a passphrase, and a stored configuration cannot open itself.
 /// Until a caller configures, every other command answers [`NOT_CONFIGURED`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SyncState {
-    session: Mutex<Option<SyncSession>>,
+    session: Arc<Mutex<Option<SyncSession>>>,
+    // An earlier session can still have an admitted PUT on the wire.
+    writes: watch::Sender<()>,
+    settings: Arc<Mutex<()>>,
 }
 
 impl SyncState {
@@ -697,16 +808,26 @@ impl SyncState {
     /// ONE SPELLING OF THE WRITE for both the open and the close, so neither
     /// can grow its own lock handling.
     fn set(&self, session: Option<SyncSession>) -> Result<(), String> {
-        *self.session.lock().map_err(|_| POISONED.to_string())? = session;
+        let mut active = self.session.lock().map_err(|_| POISONED.to_string())?;
+        if let Some(old) = active.as_ref() {
+            old.transfer.revoke();
+        }
+        *active = session;
         Ok(())
     }
-}
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    async fn purge(&self) -> Result<usize, String> {
+        let session = self.open()?;
+        session.transfer.revoke();
+        self.writes.closed().await;
+        purge_secrets(
+            session.provider.as_ref(),
+            &session.keys,
+            &session.remote.prefix,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// What [`sync_configure`] takes.
@@ -728,10 +849,7 @@ pub struct SyncConfigureArgs {
     provider: String,
     prefix: String,
     passphrase: String,
-    /// The PROVIDER's own shape, unread by anything between the caller and
-    /// `build` in `src-tauri/src/modules/sync/provider.rs`. A typed field here
-    /// would make a second backend a change to this struct rather than one file
-    /// plus one line.
+    /// Only the endpoint and bucket are retained for comparison with saved settings.
     config: Value,
 }
 
@@ -748,8 +866,17 @@ pub async fn sync_configure(
     state: tauri::State<'_, SyncState>,
     args: SyncConfigureArgs,
 ) -> Result<(), String> {
-    let provider = build(&args.provider, args.config).map_err(|e| e.to_string())?;
-    let key = keyfile_key(&args.prefix);
+    let remote = Remote {
+        provider: args.provider,
+        prefix: args.prefix,
+        endpoint: args.config["endpoint"]
+            .as_str()
+            .ok_or("sync: missing endpoint")?
+            .into(),
+        bucket: args.config["bucket"].as_str().map(String::from),
+    };
+    let provider = build(&remote.provider, args.config).map_err(|e| e.to_string())?;
+    let key = keyfile_key(&remote.prefix);
 
     let keys = match provider.get(&key).await.map_err(|e| e.to_string())? {
         Some(object) => {
@@ -795,13 +922,13 @@ pub async fn sync_configure(
         }
     };
 
-    let device = super::device_id()?;
-    state.set(Some(SyncSession {
-        keys: Arc::new(keys),
-        provider,
-        prefix: args.prefix,
-        device,
-    }))
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = settings_path().ok_or(NOT_CONFIGURED)?;
+        state.register(&path, remote, provider, Arc::new(keys), super::device_id()?)
+    })
+    .await
+    .map_err(|_| POISONED.to_string())?
 }
 
 /// Close the session this process holds.
@@ -816,57 +943,103 @@ pub async fn sync_disable(state: tauri::State<'_, SyncState>) -> Result<(), Stri
     state.set(None)
 }
 
-/// Strip every private key body the remote is still carrying.
+/// Strip remote key bodies and remove the complete assistant object.
 #[tauri::command]
 pub async fn sync_purge_secrets(state: tauri::State<'_, SyncState>) -> Result<usize, String> {
-    let session = state.open()?;
-    purge_secrets(session.provider.as_ref(), &session.keys, &session.prefix)
-        .await
-        .map_err(|e| e.to_string())
+    state.purge().await
 }
 
 /// Reconcile, and answer with what the caller has to apply.
 #[tauri::command]
 pub async fn sync_pull(
+    webview: tauri::Webview,
     state: tauri::State<'_, SyncState>,
     envelopes: Vec<Envelope>,
     etags: BTreeMap<String, String>,
+    include_assistant: Option<bool>,
 ) -> Result<PullReport, String> {
     let session = state.open()?;
-    pull(
+    assistant::reject_injected(&envelopes)?;
+    let now = now_ms();
+    let enabled = include_assistant.unwrap_or(false) && session.transfer.active();
+    let mut snapshot = if enabled {
+        assistant::snapshot(&webview, &session, now).await
+    } else {
+        None
+    };
+    let mut report = pull(
         session.provider.as_ref(),
         &session.keys,
-        &session.prefix,
+        &session.remote.prefix,
         &session.device,
         envelopes,
         etags,
-        now_ms(),
+        now,
+        snapshot.as_mut().map(|(_, slot)| slot),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if enabled {
+        let ok = match snapshot {
+            Some((snapshot, slot)) => {
+                assistant::land(&webview, &session, snapshot, slot.winner).await
+            }
+            None => false,
+        };
+        if !session.transfer.active() {
+            assistant::skip(&mut report, &session.keys);
+        } else if !ok {
+            assistant::refuse(&mut report, &session.keys);
+        }
+    }
+    Ok(report)
 }
 
 /// Publish what the caller says the remote is missing.
 #[tauri::command]
 pub async fn sync_push(
+    webview: tauri::Webview,
     state: tauri::State<'_, SyncState>,
     envelopes: Vec<Envelope>,
     etags: BTreeMap<String, String>,
+    include_assistant: Option<bool>,
 ) -> Result<PushReport, String> {
     let session = state.open()?;
-    Ok(push(
+    assistant::reject_injected(&envelopes)?;
+    let enabled = include_assistant.unwrap_or(false) && session.transfer.active();
+    let snapshot = if enabled {
+        assistant::snapshot(&webview, &session, now_ms()).await
+    } else {
+        None
+    };
+    let mut report = push(
         session.provider.as_ref(),
         &session.keys,
-        &session.prefix,
+        &session.remote.prefix,
         &session.device,
         envelopes,
         etags,
     )
-    .await)
+    .await;
+    if enabled {
+        match assistant::flush(&webview, &session, snapshot).await {
+            _ if !session.transfer.active() => {}
+            Ok(etag) => {
+                report.etags.insert(assistant::SLOT.into(), etag);
+            }
+            Err(_) => report.failed.push(PushFailure {
+                kind: "assistant".into(),
+                id: "provider".into(),
+                reason: assistant::REFUSED.into(),
+            }),
+        }
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::settings::read_settings;
     use super::*;
     use crate::modules::sync::crypto::new_keyfile;
     use crate::modules::sync::model::WIRE_VERSION;
@@ -902,6 +1075,8 @@ mod tests {
         /// What a read-only bucket, an object lock or a lifecycle policy does
         /// to every delete this provider is asked for.
         refuse_deletes: AtomicBool,
+        pause_get: Option<tokio::sync::Notify>,
+        pause_put: Option<tokio::sync::Notify>,
     }
 
     impl Fake {
@@ -946,6 +1121,9 @@ mod tests {
         {
             Box::pin(async move {
                 self.gets.lock().unwrap().push(key.to_string());
+                if let Some(pause) = &self.pause_get {
+                    pause.notified().await;
+                }
                 Ok(self
                     .objects
                     .lock()
@@ -969,6 +1147,9 @@ mod tests {
                     return Err(ProviderError::PreconditionFailed);
                 }
                 self.puts.lock().unwrap().push(key.to_string());
+                if let Some(pause) = &self.pause_put {
+                    pause.notified().await;
+                }
                 let etag = format!("etag-{}", self.puts.lock().unwrap().len());
                 let modified = self
                     .objects
@@ -1091,7 +1272,7 @@ mod tests {
         locals: Vec<Envelope>,
         etags: BTreeMap<String, String>,
     ) -> PullReport {
-        pull(fake, keys, PREFIX, "this-device", locals, etags, NOW)
+        pull(fake, keys, PREFIX, "this-device", locals, etags, NOW, None)
             .await
             .expect("pull")
     }
@@ -1634,6 +1815,541 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(report.pending, 0);
+    }
+
+    fn assistant_record(key: &str) -> Envelope {
+        let mut e = env(
+            "assistant",
+            "provider",
+            NOW,
+            "b",
+            json!({"id":"provider","provider":{"protocol":"openai","baseUrl":"https://example.invalid","model":"fixture","auth":"key","effort":null}}),
+        );
+        e.secrets = Some(json!({"key":key}));
+        e
+    }
+
+    fn configured(fake: &Arc<Fake>) -> (SyncState, SyncSession) {
+        let state = SyncState::default();
+        let session = SyncSession {
+            keys: Arc::new(keys()),
+            provider: fake.clone(),
+            remote: Remote {
+                provider: "fake".into(),
+                endpoint: "test".into(),
+                bucket: Some("one".into()),
+                prefix: PREFIX.into(),
+            },
+            device: "a".into(),
+            transfer: state.transfer(Some(
+                &json!({"config":{"enabled":true,"carrySecrets":true}}),
+            )),
+        };
+        state.set(Some(session.clone())).unwrap();
+        (state, session)
+    }
+
+    #[tokio::test]
+    async fn slow_configure_cannot_republish_to_a_purged_prefix() {
+        let fake = Arc::new(Fake::default());
+        let (state, s) = configured(&fake);
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let save = |prefix: &str, carry: bool| {
+            let saved = json!({"config":{"provider":"fake","endpoint":"test","bucket":"one",
+                "prefix":prefix,"enabled":true,"carrySecrets":carry}});
+            state
+                .write_settings(&path, &saved.to_string(), true)
+                .unwrap();
+        };
+        let mine = assistant_record("dummy-key");
+        publish(&fake, &s.keys, &mine, "old", None);
+        save(PREFIX, true);
+        // Resume the registration step only after Settings has purged A and enabled B.
+        let register = |prefix: &str| {
+            let remote = Remote {
+                prefix: prefix.into(),
+                ..s.remote.clone()
+            };
+            state.register(
+                &path,
+                remote,
+                fake.clone(),
+                s.keys.clone(),
+                s.device.clone(),
+            )
+        };
+        save(PREFIX, false);
+        assert_eq!(state.purge().await.unwrap(), 1);
+        save("other", true);
+        let send = async || {
+            let current = state.open().unwrap();
+            assistant::publish(
+                current.provider.as_ref(),
+                &current.keys,
+                &current.remote.prefix,
+                &mine,
+                &current.transfer,
+                || async { true },
+            )
+            .await
+        };
+        let late = register(PREFIX);
+        let sent = send().await;
+        assert!(fake.puts().is_empty(), "late configure published to A");
+        assert!(late.is_err() && sent.is_err());
+        register("other").unwrap();
+        send().await.unwrap();
+        assert_eq!(
+            fake.puts(),
+            [object_key("other", &assistant::name(&s.keys))]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn slow_configure_destination_change_revokes_an_open_session() {
+        let (state, s) = configured(&Arc::new(Fake::default()));
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut saved = json!({"config":{"provider":"fake","endpoint":"test","bucket":"one",
+            "prefix":PREFIX,"enabled":true,"carrySecrets":true,"region":"other","cas":true}});
+        state
+            .write_settings(&path, &saved.to_string(), true)
+            .unwrap();
+        assert!(s.transfer.active());
+        saved["config"]["bucket"] = json!("two");
+        state
+            .write_settings(&path, &saved.to_string(), true)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!s.transfer.active());
+    }
+
+    #[tokio::test]
+    async fn assistant_opt_out_during_get_prevents_publication() {
+        let fake = Arc::new(Fake {
+            pause_get: Some(Default::default()),
+            ..Default::default()
+        });
+        let (state, s) = configured(&fake);
+        let mine = assistant_record("dummy-key");
+        let send = assistant::publish(
+            fake.as_ref(),
+            &s.keys,
+            PREFIX,
+            &mine,
+            &s.transfer,
+            || async { true },
+        );
+        tokio::pin!(send);
+        tokio::select! { biased; _ = &mut send => panic!("GET did not wait"), _ = std::future::ready(()) => {} }
+        assert_eq!(fake.gets().len(), 1);
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        state
+            .write_settings(
+                &path,
+                r#"{"config":{"enabled":true,"carrySecrets":false}}"#,
+                true,
+            )
+            .unwrap();
+        assert!(!s.transfer.active());
+        state
+            .write_settings(
+                &path,
+                r#"{"config":{"enabled":true,"carrySecrets":true},"dirty":[]}"#,
+                false,
+            )
+            .unwrap();
+        let saved = read_settings(&path).unwrap();
+        assert_eq!(saved["config"]["carrySecrets"], false);
+        assert!(!state.transfer(Some(&saved)).active());
+        state.purge().await.unwrap();
+        let on = r#"{"config":{"enabled":true,"carrySecrets":true}}"#;
+        state.write_settings(&path, on, true).unwrap();
+        let fresh = state.transfer(Some(&read_settings(&path).unwrap()));
+        assert!(fresh.active() && !s.transfer.active());
+        std::fs::remove_file(&path).unwrap();
+        fake.pause_get.as_ref().unwrap().notify_one();
+        assert!(send.await.is_err());
+        assert!(fake.puts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn assistant_opt_out_drains_admitted_put_before_purge() {
+        let fake = Arc::new(Fake {
+            pause_put: Some(Default::default()),
+            ..Default::default()
+        });
+        let (state, s) = configured(&fake);
+        let mine = assistant_record("dummy-key");
+        let send = assistant::publish(
+            fake.as_ref(),
+            &s.keys,
+            PREFIX,
+            &mine,
+            &s.transfer,
+            || async { true },
+        );
+        tokio::pin!(send);
+        tokio::select! { biased; _ = &mut send => panic!("PUT did not wait"), _ = std::future::ready(()) => {} }
+        assert_eq!(fake.puts().len(), 1);
+        // Saving requests a new pull, which can reopen the session before removal.
+        state
+            .set(Some(SyncSession {
+                transfer: state.transfer(None),
+                ..s.clone()
+            }))
+            .unwrap();
+        let purge = state.purge();
+        tokio::pin!(purge);
+        tokio::select! { biased; _ = &mut purge => panic!("purge overtook PUT"), _ = std::future::ready(()) => {} }
+        fake.pause_put.as_ref().unwrap().notify_one();
+        send.await.unwrap();
+        assert_eq!(purge.await.unwrap(), 1);
+        assert!(fake.objects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn assistant_opt_out_during_pull_skips_landing_and_prune() {
+        let keys = keys();
+        for remote in [
+            assistant_record("dummy-key"),
+            grave("assistant", "provider", 0, "a"),
+        ] {
+            let fake = Fake {
+                pause_get: Some(Default::default()),
+                ..Default::default()
+            };
+            publish(&fake, &keys, &remote, "old", Some(0));
+            let mut slot = assistant::Reconcile::default();
+            let transfer = slot.transfer.clone();
+            let report = {
+                let read = pull(
+                    &fake,
+                    &keys,
+                    PREFIX,
+                    "a",
+                    vec![],
+                    BTreeMap::new(),
+                    NOW,
+                    Some(&mut slot),
+                );
+                tokio::pin!(read);
+                tokio::select! { biased; _ = &mut read => panic!("GET did not wait"), _ = std::future::ready(()) => {} }
+                transfer.revoke();
+                fake.pause_get.as_ref().unwrap().notify_one();
+                read.await.unwrap()
+            };
+            assert!(fake.deletes().is_empty() && slot.winner.is_none());
+            assert_eq!(report, PullReport::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_sealed_records_are_quarantined_before_landing() {
+        let keys = keys();
+        let fake = Fake::default();
+        publish(&fake, &keys, &host("good", NOW, "b", "other"), "good", None);
+        let bad = grave("host", "h", NOW, "b");
+        let raw = serde_json::to_string(&bad).unwrap();
+        let provider = assistant_record("dummy-key");
+        let doubled = assistant::encode(provider.clone()).unwrap().replace(
+            r#""assistantKey":"#,
+            r#""assistantKey":"other","assistantKey":"#,
+        );
+        let seed = |e, text: &str| {
+            fake.seed(
+                &key_of(&keys, e),
+                serde_json::to_vec(&seal_record(&keys, text).unwrap()).unwrap(),
+                "bad",
+                None,
+            )
+        };
+        seed(&provider, &doubled);
+        for text in [
+            raw.replace(r#""deleted":true"#, r#""deleted":false,"deleted":true"#),
+            raw.replace(r#""id":"h""#, r#""id":"other","i\u0064":"h""#),
+        ] {
+            assert_ne!(text, raw);
+            seed(&bad, &text);
+            let mut slot = assistant::Reconcile::default();
+            let report = pull(
+                &fake,
+                &keys,
+                PREFIX,
+                "a",
+                vec![host("h", NOW - 1, "a", "mine")],
+                BTreeMap::new(),
+                NOW,
+                Some(&mut slot),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.quarantined.len(), 2);
+            assert!(slot.winner.is_none() && !report.assistant_owed);
+            assert!(matches!(
+                outcome(&report, "good"),
+                Outcome::RemoteOnly { .. }
+            ));
+            assert!(matches!(outcome(&report, "h"), Outcome::LocalOnly { .. }));
+            assert_eq!(report.etags.len(), 1);
+            assert!(fake.deletes().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_wire_is_invisible_to_old_purge_and_new_off_readers() {
+        let keys = keys();
+        let fake = Fake::cas(true);
+        let a = assistant_record("dummy-key");
+        let object = key_of(&keys, &a);
+        let bytes = seal_envelope(&keys, &a).unwrap();
+        let plain = open_record(&keys, serde_json::from_slice(&bytes).unwrap()).unwrap();
+        let legacy: Envelope = serde_json::from_str(&plain).unwrap();
+        assert!(legacy.secrets.is_none() && !legacy.record.to_string().contains("dummy-key"));
+        assert!(open_envelope(&keys, &bytes).unwrap() == a);
+        fake.seed(&object, bytes, "etag", None);
+        let off = pull_with(
+            &fake,
+            &keys,
+            vec![],
+            BTreeMap::from([("assistant:provider".into(), "etag".into())]),
+        )
+        .await;
+        assert!(off.records.is_empty() && off.etags.is_empty() && off.quarantined.is_empty());
+        assert!(fake.gets().is_empty());
+        fake.refuse_deletes.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            purge_secrets(&fake, &keys, PREFIX).await,
+            Err(ProviderError::Remote { status: 403, .. })
+        ));
+        assert!(fake.objects.lock().unwrap().contains_key(&object));
+        fake.refuse_deletes.store(false, Ordering::SeqCst);
+        fake.reject_once.lock().unwrap().insert(object.clone());
+        assert_eq!(purge_secrets(&fake, &keys, PREFIX).await.unwrap(), 1);
+        assert_eq!(fake.deletes(), vec![object.clone(), object]);
+        assert!(fake.puts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn assistant_two_devices_reconcile_and_retry_without_plaintext_reports() {
+        let keys = keys();
+        let fake = Fake::cas(true);
+        let first = assistant_record("dummy-a");
+        let mut second = assistant_record("dummy-b");
+        second.device = "other".into();
+        assert!(assistant::reject_injected(std::slice::from_ref(&first)).is_err());
+        let object = key_of(&keys, &first);
+        let transfer = Transfer::default();
+        let publish_one =
+            |mine| assistant::publish(&fake, &keys, PREFIX, mine, &transfer, || async { true });
+        let mut slot = assistant::Reconcile {
+            local: Some(first.clone()),
+            ..Default::default()
+        };
+        let report = pull(
+            &fake,
+            &keys,
+            PREFIX,
+            "a",
+            vec![],
+            BTreeMap::new(),
+            NOW,
+            Some(&mut slot),
+        )
+        .await
+        .unwrap();
+        assert!(report.assistant_owed && report.pending == 1 && report.records.is_empty());
+        let etag = publish_one(&first).await.unwrap();
+        let mut clean = assistant::Reconcile::default();
+        let report = pull(
+            &fake,
+            &keys,
+            PREFIX,
+            "b",
+            vec![],
+            BTreeMap::from([(assistant::SLOT.into(), etag)]),
+            NOW,
+            Some(&mut clean),
+        )
+        .await
+        .unwrap();
+        assert!(clean.winner.as_ref() == Some(&first));
+        assert!(report.records.is_empty() && !report.assistant_owed);
+        assert!(!serde_json::to_string(&report).unwrap().contains("dummy-a"));
+        fake.reject_once.lock().unwrap().insert(object.clone());
+        publish_one(&second).await.unwrap();
+        assert!(fake.reject_once.lock().unwrap().is_empty());
+        let fresh = pull(
+            &fake,
+            &keys,
+            PREFIX,
+            "a",
+            vec![],
+            report.etags,
+            NOW,
+            Some(&mut slot),
+        )
+        .await
+        .unwrap();
+        assert!(slot.winner.as_ref() == Some(&second));
+        assert!(fresh.records.is_empty() && fresh.pending == 0);
+        let mut same = assistant::Reconcile {
+            local: slot.winner.take(),
+            ..Default::default()
+        };
+        let same_report = pull(
+            &fake,
+            &keys,
+            PREFIX,
+            "a",
+            vec![],
+            fresh.etags,
+            NOW,
+            Some(&mut same),
+        )
+        .await
+        .unwrap();
+        assert!(same.winner.is_none() && !same_report.assistant_owed);
+        let tombstone = grave("assistant", "provider", NOW, "a");
+        assert!(
+            assistant::publish(&fake, &keys, PREFIX, &tombstone, &transfer, || async {
+                false
+            })
+            .await
+            .is_err()
+        );
+        publish_one(&tombstone).await.unwrap();
+        publish_one(&second).await.unwrap();
+        assert_eq!(fake.puts().len(), 3);
+        let report = pull(
+            &fake,
+            &keys,
+            PREFIX,
+            "b",
+            vec![],
+            same_report.etags,
+            NOW,
+            Some(&mut same),
+        )
+        .await
+        .unwrap();
+        assert!(same.winner.as_ref() == Some(&tombstone) && report.records.is_empty());
+        let mut stale = assistant::Reconcile {
+            local: Some(first.clone()),
+            ..Default::default()
+        };
+        let report = pull(
+            &fake,
+            &keys,
+            PREFIX,
+            "b",
+            vec![],
+            report.etags,
+            NOW + TOMBSTONE_TTL_MS,
+            Some(&mut stale),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome(&report, "provider"),
+            Outcome::LocalOnly { stale: true }
+        ));
+        assert!(!report.assistant_owed && stale.winner.is_none());
+    }
+
+    #[tokio::test]
+    async fn assistant_invalid_objects_never_become_local_only_or_destructive_writes() {
+        let keys = keys();
+        let fake = Fake::cas(true);
+        let mine = assistant_record("dummy-api-key");
+        let good = host("h", NOW, "b", "normal");
+        publish(&fake, &keys, &good, "host", None);
+        let object = key_of(&keys, &mine);
+        let mut raw = serde_json::to_value(&mine).unwrap();
+        raw.as_object_mut().unwrap().remove("secrets");
+        raw["assistantKey"] = json!("dummy-remote");
+        let mut bad = vec![
+            serde_json::to_value(&good).unwrap(),
+            serde_json::to_value(&mine).unwrap(),
+        ];
+        for (field, val) in [
+            ("v", json!(2)),
+            ("id", json!("other")),
+            ("assistantKey", json!("")),
+            ("deleted", json!(true)),
+            ("secrets", json!({})),
+            ("record", Value::Null),
+        ] {
+            let mut v = raw.clone();
+            v[field] = val;
+            bad.push(v);
+        }
+        for v in bad {
+            let bytes = serde_json::to_vec(&seal_record(&keys, &v.to_string()).unwrap()).unwrap();
+            fake.seed(&object, bytes, "unchanged", Some(0));
+            let mut slot = assistant::Reconcile {
+                local: Some(mine.clone()),
+                ..Default::default()
+            };
+            let report = pull(
+                &fake,
+                &keys,
+                PREFIX,
+                "b",
+                vec![],
+                BTreeMap::new(),
+                NOW,
+                Some(&mut slot),
+            )
+            .await
+            .unwrap();
+            assert!(
+                slot.winner.is_none()
+                    && !report.assistant_owed
+                    && report.pending == 0
+                    && !report.etags.contains_key(assistant::SLOT)
+            );
+            assert_eq!(report.quarantined.len(), 1);
+            assert!(matches!(outcome(&report, "h"), Outcome::RemoteOnly { .. }));
+            assert!(!serde_json::to_string(&report).unwrap().contains("dummy-"));
+            assert!(assistant::publish(
+                &fake,
+                &keys,
+                PREFIX,
+                &mine,
+                &Transfer::default(),
+                || async { true }
+            )
+            .await
+            .is_err());
+            assert!(purge_secrets(&fake, &keys, PREFIX).await.is_err());
+        }
+        assert!(fake.puts().is_empty() && fake.deletes().is_empty());
+        let misplaced = Fake::cas(true);
+        misplaced.seed(
+            &key_of(&keys, &good),
+            seal_envelope(&keys, &mine).unwrap(),
+            "moved",
+            None,
+        );
+        let mut slot = assistant::Reconcile {
+            local: Some(mine),
+            ..Default::default()
+        };
+        let report = pull(
+            &misplaced,
+            &keys,
+            PREFIX,
+            "b",
+            vec![],
+            BTreeMap::new(),
+            NOW,
+            Some(&mut slot),
+        )
+        .await
+        .unwrap();
+        assert!(report.records.is_empty() && report.etags.is_empty() && !report.assistant_owed);
+        assert_eq!(report.quarantined.len(), 1);
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+import { assistant } from "@/modules/assistant/assistantRuntime";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { exit } from "@tauri-apps/plugin-process";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -88,38 +89,56 @@ export function useQuitGuard(flush: () => Promise<void>, enabled: boolean): Quit
   }, []);
 
   useEffect(() => {
-    if (!enabled) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     getCurrentWindow()
       .onCloseRequested((event) => {
-        if (closingRef.current) return;
+        const state = assistant.store.getState();
+        if (
+          disposed ||
+          closingRef.current ||
+          (!enabled && !state.chat && !state.recovery && !state.disposing)
+        )
+          return;
         // Every path below finishes the close itself, so keep the window alive
         // for the flush (and the prompt, when one is needed).
         event.preventDefault();
-        const busy = busyTerminalCount();
+        const busy = enabled ? busyTerminalCount() : 0;
         if (busy === 0) {
-          closingRef.current = true;
-          void finish(false);
+          assistant.guard(null, () => {
+            closingRef.current = true;
+            if (enabled) void finish(false);
+            else
+              void getCurrentWindow()
+                .destroy()
+                .catch(() => exit(0));
+          });
           return;
         }
         setBusyCount(busy);
       })
       .then((un) => {
-        unlisten = un;
+        if (disposed) un();
+        else unlisten = un;
       })
       .catch(() => {
         /* no real Tauri close event (dev browser shim): nothing to flush on */
       });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [enabled, finish]);
 
   const cancel = useCallback(() => setBusyCount(null), []);
 
   const quit = useCallback(
     (force: boolean) => {
-      closingRef.current = true;
       setBusyCount(null);
-      void finish(force);
+      assistant.guard(null, () => {
+        closingRef.current = true;
+        void finish(force);
+      });
     },
     [finish],
   );

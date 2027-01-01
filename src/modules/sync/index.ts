@@ -40,7 +40,6 @@ import {
   SYNC_STORE_PATH,
   SYNC_WEBDAV_PASSWORD_ACCOUNT,
   SYNC_WEBDAV_USERNAME_ACCOUNT,
-  type Envelope,
   type PullReport,
   type PushReport,
   type SyncCommands,
@@ -52,15 +51,15 @@ import {
 /** The registered commands the scheduler drives, with their names spelled at
  *  the call - see `SyncCommands` for why they are not passed as variables. */
 const commands: SyncCommands = {
-  pull: (envelopes: Envelope[], etags: Record<string, string>) =>
-    invoke<PullReport>("sync_pull", { envelopes, etags }),
-  push: (envelopes: Envelope[], etags: Record<string, string>) =>
-    invoke<PushReport>("sync_push", { envelopes, etags }),
+  pull: (envelopes, etags, includeAssistant) =>
+    invoke<PullReport>("sync_pull", { envelopes, etags, includeAssistant }),
+  push: (envelopes, etags, includeAssistant) =>
+    invoke<PushReport>("sync_push", { envelopes, etags, includeAssistant }),
 };
 
 /**
  * The configuration the Rust process currently holds a session for, as the
- * exact arguments that opened it.
+ * arguments and switches that opened it.
  *
  * MEMOIZED, because `openSession` runs before every pass and opening one costs
  * a PBKDF2 at six hundred thousand iterations and a GET of the keyfile.
@@ -78,6 +77,7 @@ const commands: SyncCommands = {
  * non-secret half would leave a device stuck on the wrong one until relaunch.
  */
 let openedWith: string | null = null;
+let requestRevision = 0;
 
 /**
  * Turn the stored configuration into an open session in the Rust process.
@@ -100,6 +100,7 @@ let openedWith: string | null = null;
  * body and is the same on every provider.
  */
 async function openSession(config: SyncConfig): Promise<void> {
+  const revision = requestRevision;
   const webdav = config.provider === "webdav";
   // The credential is a PAIR either way - an access key id and its secret, or a
   // username and its password - so one read serves both and the accounts it
@@ -134,13 +135,13 @@ async function openSession(config: SyncConfig): Promise<void> {
           secretAccessKey: credentialSecret ?? "",
         },
   };
-  const fingerprint = JSON.stringify(args);
+  const fingerprint = JSON.stringify([args, config.enabled, config.carrySecrets]);
   if (fingerprint === openedWith) return;
   await invoke<void>("sync_configure", { args });
   // AFTER the command resolves, never before: a configuration that failed to
   // open must be retried on the next pass, and recording it first would make
   // one wrong passphrase permanent for the session.
-  openedWith = fingerprint;
+  if (revision === requestRevision) openedWith = fingerprint;
 }
 
 /**
@@ -231,6 +232,7 @@ export function startSync(): () => void {
     // answering that nothing is configured, for the life of the process, with
     // the memo skipping the one call that would fix it. Costs one extra
     // `sync_configure` per settings action, which is exactly when one is wanted.
+    requestRevision++;
     openedWith = null;
     if (e.payload === "push") void scheduler.pushNow();
     else void scheduler.pullNow();

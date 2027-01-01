@@ -46,4 +46,5 @@ export const IPC_EVENTS = {
    * IPC boundary would put half the policy where the other half cannot see it.
    */
   SYNC_FOCUSED: "tervia:sync-focused",
+  ASSISTANT_PROVIDER_CHANGED: "tervia:assistant-provider-changed",
 } as const;

@@ -64,6 +64,33 @@ the same change that lifts it.
   every reference lets go. `src/modules/ssh/tunnel.ts` (`sessionFor`).
   Changes when: a report of an edit not applying.
 
+## SSH assistant
+
+- **Older clients skip the provider.** Older v3 backup readers import the
+  other records but omit the provider on re-export. Older sync clients skip
+  the provider and cannot purge it. Use a current version for removal.
+  `src-tauri/src/modules/backup.rs` (`backup_open_payload`),
+  `src-tauri/src/modules/sync/engine.rs` (`purge_secrets`). Changes when:
+  all readers support the provider slot.
+- **One active chat, POSIX SSH only.** `assistant_open` in
+  `src-tauri/src/modules/assistant/mod.rs` needs a live main-window SSH shell.
+  No local, RDP, SFTP or Windows OpenSSH execution. `run` in
+  `src-tauri/src/modules/ssh/jobs.rs` starts each command in a fresh `/bin/sh`
+  with an explicit absolute directory or the login default. No interactive
+  prompts. A full server channel pool can reject a job. Stop needs signal,
+  close and process-group evidence; otherwise it is unconfirmed. Check the
+  host independently. Changes when other targets or job isolation have a
+  tested execution and cancellation contract.
+- **Bounded evidence, not bounded spending.** `Context` in
+  `src-tauri/src/modules/assistant/provider/context.rs` compacts text to
+  512 KiB, retaining recent exchanges and marking omissions. Eight completed
+  jobs retain up to the first and last 32 KiB per stream. Model excerpts use
+  up to 4 KiB per edge after escaping. Image memory is budgeted separately.
+  Large steps can fail before dispatch. Provider limits can be lower. Cache
+  use and effort support vary; missing usage is unknown, not zero. No local
+  response cache, cost ceiling, time limit or bound on the number of steps.
+  Changes when provider accounting and limits can be enforced reliably.
+
 ## Terminal
 
 - **Only a detected AI CLI gets a resize nudge after leaving the alternate
@@ -281,12 +308,19 @@ the same change that lifts it.
   "encrypted" without its passphrase. `src/modules/sync/scheduler.ts`
   (`rederive`), `src/modules/vault/keyInspect.ts` (`vaultKeyFactsFrom`).
   Changes when: a passphrase cache exists.
-- **Stripping key bodies from the remote only holds once every device
-  stops carrying them.** `merge` never merges the secrets component, so a
-  device still holding a body republishes it on its next reconcile; the
-  purge is per-fleet wearing a per-device button.
+- **Removal from the remote only holds once every device stops carrying
+  private key bodies and the SSH assistant provider with its API key.**
+  Turn the carry switch off and save on every device first. A device still
+  carrying either can publish its local copy again. Removal does not erase
+  local copies or earlier backups. A storage server can finish an upload
+  after the client reports a failure or timeout, even after removal. If an
+  upload just failed or timed out, repeat removal once it has settled.
   `src-tauri/src/modules/sync/engine.rs` (`purge_secrets`). Changes when:
-  a device registry exists.
+  devices and pending server writes can be accounted for.
+- **Only Settings changes the sync configuration.** Editing `tervia-sync.json`
+  in Tervia preserves the saved configuration. Use Settings to change it.
+  `src-tauri/src/modules/sync/engine/settings.rs` (`write_settings`).
+  Changes when: the editor supports sync configuration changes.
 - **Deleting a key body on one device does not stick while another still
   holds it.** `hasPrivateKey` travels as a record field; a device still
   holding the body corrects the flag back to `true` on landing, so the
@@ -294,6 +328,12 @@ the same change that lifts it.
   message. `src/modules/sync/scheduler.ts` (`rederive`),
   `src-tauri/src/modules/sync/model.rs` (`DEVICE_LOCAL_FIELDS`). Changes
   when: `hasPrivateKey` becomes per-device.
+- **Concurrent writes can lose a change.** WebDAV and S3 without conditional
+  writes can silently overwrite a concurrent edit, including a provider
+  change or Forget. Even with conditional writes on S3, two devices creating
+  the first provider object can overwrite each other because neither has an etag.
+  `src-tauri/src/modules/sync/engine.rs` (`push`).
+  Changes when: every storage backend enforces conditional writes.
 - **Two devices configuring one empty prefix at once can strand a root
   key.** `sync_configure` writes a fresh root key unconditionally when
   none exists; a race between two devices lets the second overwrite the
@@ -303,7 +343,8 @@ the same change that lifts it.
 ## Tombstones and record stamps
 
 - **A device offline longer than 90 days can resurrect a deleted
-  record.** A tombstone drops at 90 days; a device unsynced that long
+  record, including a forgotten SSH assistant provider.** A tombstone drops
+  at 90 days; a device unsynced that long
   never saw it and republishes the record on its next push. An expired
   remote tombstone is skipped, and an untouched local record past the
   window is reported as stale, not deleted. Deliberate exception: an empty

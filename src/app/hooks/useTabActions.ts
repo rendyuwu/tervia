@@ -1,3 +1,4 @@
+import { assistant } from "@/modules/assistant/assistantRuntime";
 import { toast } from "@/components/ui/toast";
 import {
   activeLeaf,
@@ -145,7 +146,8 @@ export function useTabActions({
         });
         return;
       }
-      disposeTab(id);
+      const tab = tabs.find((t) => t.id === id);
+      assistant.guard(tab?.kind === "pane" ? leafIds(tab.paneTree) : [], () => disposeTab(id));
     },
     [tabs, disposeTab, leafHasRunningProcess],
   );
@@ -173,7 +175,7 @@ export function useTabActions({
         });
         return;
       }
-      closePaneByLeaf(leafId);
+      assistant.guard([leafId], () => closePaneByLeaf(leafId));
     },
     [leafHasRunningProcess, closePaneByLeaf],
   );
@@ -186,16 +188,18 @@ export function useTabActions({
   const requestCloseLeaves = useCallback(
     (leafIds: number[]) => {
       const { silent, confirm } = splitBatchClose(tabsRef.current, leafIds, leafHasRunningProcess);
-      for (const leafId of silent) closePaneByLeaf(leafId);
-      if (confirm.length === 0) return;
-      // One leaf gets exactly today's single-leaf prompt, title and all.
-      if (confirm.length === 1) {
-        requestCloseLeaf(confirm[0].leafId);
-        return;
-      }
-      setPendingClose({
-        target: { kind: "leaves", leafIds: confirm.map((c) => c.leafId) },
-        reason: confirm.every((c) => c.reason === confirm[0].reason) ? confirm[0].reason : "both",
+      assistant.guard(silent, () => {
+        for (const leafId of silent) closePaneByLeaf(leafId);
+        if (confirm.length === 0) return;
+        // One leaf gets exactly today's single-leaf prompt, title and all.
+        if (confirm.length === 1) {
+          requestCloseLeaf(confirm[0].leafId);
+          return;
+        }
+        setPendingClose({
+          target: { kind: "leaves", leafIds: confirm.map((c) => c.leafId) },
+          reason: confirm.every((c) => c.reason === confirm[0].reason) ? confirm[0].reason : "both",
+        });
       });
     },
     [leafHasRunningProcess, closePaneByLeaf, requestCloseLeaf],
@@ -204,10 +208,18 @@ export function useTabActions({
   const confirmClose = useCallback(() => {
     if (!pendingClose) return;
     const { target } = pendingClose;
-    if (target.kind === "tab") disposeTab(target.tabId);
-    else if (target.kind === "leaf") closePaneByLeaf(target.leafId);
-    else for (const leafId of target.leafIds) closePaneByLeaf(leafId);
     setPendingClose(null);
+    if (target.kind === "tab") {
+      const tab = tabsRef.current.find((t) => t.id === target.tabId);
+      assistant.guard(tab?.kind === "pane" ? leafIds(tab.paneTree) : [], () =>
+        disposeTab(target.tabId),
+      );
+    } else {
+      const ids = target.kind === "leaf" ? [target.leafId] : target.leafIds;
+      assistant.guard(ids, () => {
+        for (const leafId of ids) closePaneByLeaf(leafId);
+      });
+    }
   }, [pendingClose, disposeTab, closePaneByLeaf]);
 
   const cancelClose = useCallback(() => {

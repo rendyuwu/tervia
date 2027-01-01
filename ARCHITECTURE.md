@@ -23,7 +23,7 @@ flowchart LR
 - The webview never touches the OS. Only commands do.
 - Modules import each other through `@/*`, never a relative path (`scripts/check-imports.mjs`).
 - Tabs never unmount. Inactive ones are hidden (`panes/PaneStack.tsx`), so sessions keep streaming.
-- Secrets live only in the secret store (`secrets_*` commands). Store files hold metadata and `has*` flags.
+- Secrets live only in the secret store. The assistant profile is private to Rust, outside generic `secrets_*` commands. Store files hold metadata and `has*` flags.
 - A remote path is never resolved against the local disk (`isRemoteEditorLeaf`, `editorPaneSession` in `terminal/lib/panes.ts`).
 - Frontend paths are forward-slash. Split them with `src/lib/path.ts`.
 - No blocking work in a sync command: Windows runs those on the UI thread. Pinned by `ui_thread_guard` in `lib.rs`.
@@ -92,11 +92,39 @@ App-data dir of the bundle id (`dev.rendy.tervia`; `pnpm tauri:dev` uses
 - Secret services: `tervia-hosts`, `tervia-vault`, `tervia-sync`. Accounts are `<id>::<field>`.
 - Synced records carry `updatedAt`. Deletes leave 90-day tombstones (`src/lib/tombstones.ts`). Device-local fields never sync: pins, last connected, `startWithApp`.
 
+## SSH assistant
+
+`src/modules/assistant/lifecycle.ts` owns the dock and its transcript. The
+winning SSH shell claim supplies a private binding, never a mirrored status.
+`src-tauri/src/modules/assistant/mod.rs` binds one live chat to that main
+document, leaf, shell, session, target, provider generation and policy revision.
+A bounded, ordered event channel carries state before dependent task events.
+Only metadata and Stop for an outstanding job survive a page change.
+
+`assistant/native/` collects setup, sharing, mode and command decisions.
+`assistant/profile.rs` verifies both halves of a profile change around a
+persisted disabled state. The versioned `tervia-assistant.json` holds the
+active generation, provider change or deletion stamp, account bases and exact
+rules, never keys. Only the provider settings and key travel together. Chats,
+grants and decoded attachments are volatile. External replacement revokes
+sharing and emits `tervia:assistant-provider-changed` with the old generation.
+The dock drops stale replies, clears drafts and reloads configuration and job
+control without opening a chat.
+
+`assistant/task.rs` consumes one complete provider generation per step.
+`assistant/provider.rs` streams one compatible dialect, with explicit model
+listing independent of inference. Context compaction preserves the objective
+and latest exchange. Reviewed images stay outside the text budget. A shared
+synchronous gate orders HTTP admission, revocation and each poll of SSH exec.
+`ssh/jobs.rs` runs a separate channel with no PTY and closed stdin. Once
+committed it drains independently of chat cancellation. Continue waits for
+the same job and appends the result once. No PTY input or job replay.
+
 ## Flows
 
 - **Local terminal**: xterm, `pty_write`, daemon PTY, output over a Channel, xterm.
 - **SSH terminal**: `ssh/tunnel.ts` reuses or opens the host's session (`ssh_open`: jump chain, host-key prompt), then one `ssh_shell_open` channel per tab. The last reference closes the session.
 - **Forward**: rule, session for its host, then `ssh_forward_open` (`-L`), `ssh_remote_forward_open` (`-R`) or `ssh_socks_open` (`-D`).
 - **RDP**: optional SSH tunnel (`rdp/dial.ts`), `rdp_open`, `frameReady` event, `rdp_take_frame`, canvas.
-- **Backup**: export calls `backup_seal_payload` (Rust reads the secrets and seals). Import calls `backup_open_payload`, validates, writes the stores, then `backup_apply_secrets`.
-- **Sync**: an edit marks its record dirty and pushes after 5 s. Window focus pulls (60 s floor), merges in Rust, and lands each record through its store's `applyRemote`.
+- **Backup**: Rust seals the complete provider under `keySecrets[""].assistant` in v3. Older readers withhold the group and cannot address the empty ID. `backup_open_payload` parks the provider outside metadata. `backup_apply_secrets` writes ordinary credentials first and separately reports the provider dialect or refusal. The file contains the sealed blob, not the report.
+- **Sync**: an edit marks its record dirty and pushes after 5 s. Window focus pulls (60 s floor). Rust merges records; JS stores land ordinary records through `applyRemote`. With sync and `carrySecrets` on, `includeAssistant` lets Rust reconcile `assistant:provider` even without JS envelopes. The key is `assistantKey` inside the sealed v1 object, outside the field older purges strip. Pull rechecks this slot regardless of etag. `assistantOwed` schedules one dirty flush. Save, Forget and import mark it dirty; remote apply does not.

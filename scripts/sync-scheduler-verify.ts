@@ -84,8 +84,12 @@
 /// <reference types="node" />
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { setImmediate as drain } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { emit } from "@tauri-apps/api/event";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
+import { markDirty } from "../src/lib/dirtySink";
 import type { FileKeyValueStore } from "../src/lib/fileKeyValueStore";
 import { createWriteQueue, type RecoveredStoreIo } from "../src/lib/recoveredStore";
 import { TOMBSTONE_TTL_MS, TOMBSTONES_KEY, type Tombstone } from "../src/lib/tombstones";
@@ -109,6 +113,7 @@ import {
   SYNC_CONFIG_KEY,
   SYNC_DIRTY_KEY,
   SYNC_ETAGS_KEY,
+  SYNC_REQUEST_EVENT,
   SYNC_STATUS_KEY,
   WIRE_VERSION,
   namesTheSameRemote,
@@ -123,6 +128,8 @@ import type { SecretsIo } from "../src/modules/vault/adapters";
 import type { KeyInspectResult } from "../src/modules/vault/keyInspect";
 import { createVaultStore } from "../src/modules/vault/store";
 import {
+  HOST_KEYRING_SERVICE,
+  HOST_SSH_PASSWORD_FIELD,
   IDENTITY_TOMBSTONE_KIND,
   KEY_PRIVATE_KEY_FIELD,
   KEY_TOMBSTONE_KIND,
@@ -302,6 +309,7 @@ function harness(
     enabled?: boolean;
     label?: string;
     hosts?: Host[];
+    hostSecrets?: SecretsIo;
     groups?: HostGroup[];
     hostGraves?: Tombstone[];
     identities?: VaultIdentity[];
@@ -381,24 +389,26 @@ function harness(
    *  what a mid-session outage actually looks like. */
   let failPush: string | null = null;
   const calls = { pull: 0, push: 0 };
-  const pulled: { envelopes: Envelope[]; etags: Record<string, string> }[] = [];
-  const pushed: { envelopes: Envelope[]; etags: Record<string, string> }[] = [];
+  type Pass = { envelopes: Envelope[]; etags: Record<string, string>; includeAssistant: boolean };
+  const pulled: Pass[] = [];
+  const pushed: Pass[] = [];
   const commands: SyncCommands = {
-    async pull(envelopes, etags) {
+    async pull(envelopes, etags, includeAssistant) {
       calls.pull++;
-      pulled.push({ envelopes, etags });
+      pulled.push({ envelopes, etags, includeAssistant });
       if (seed.park) await parked;
       if (failPull) throw new Error(failPull);
-      return (
-        seed.pulls?.shift() ??
-        seed.pull ?? { records: [], etags: {}, quarantined: [], pruned: 0, pending: 0 }
-      );
+      return seed.pulls?.shift() ?? seed.pull ?? reportOf([]);
     },
-    async push(envelopes, etags) {
+    async push(envelopes, etags, includeAssistant) {
       calls.push++;
-      pushed.push({ envelopes, etags });
+      pushed.push({ envelopes, etags, includeAssistant });
       if (failPush) throw new Error(failPush);
-      return seed.push ?? { etags: {}, failed: [] };
+      if (!seed.push) return { etags: {}, failed: [] };
+      return {
+        ...seed.push,
+        failed: seed.push.failed.filter((f) => f.kind !== "assistant" || includeAssistant),
+      };
     },
   };
 
@@ -406,7 +416,7 @@ function harness(
 
   const hosts = createHostsStore({
     store: hostsData,
-    secrets: noSecrets,
+    secrets: seed.hostSecrets ?? noSecrets,
     now,
     markDirty: (d) => scheduler.markDirty(d),
   });
@@ -570,6 +580,7 @@ const localOnly = (kind: string, id: string, stale: boolean): Reconciled => ({
 /** One pull report carrying `records` and nothing else: no etags, nothing
  *  quarantined, nothing pruned, nothing pending. */
 const reportOf = (records: Reconciled[]): PullReport => ({
+  assistantOwed: false,
   records,
   etags: {},
   quarantined: [],
@@ -724,6 +735,7 @@ async function b7(): Promise<void> {
   const unchanged = harness({
     hosts: [host("h-1")],
     pull: {
+      assistantOwed: false,
       records: [merged(HOST_TOMBSTONE_KIND, "h-1", host("h-1"), { changed: false })],
       etags: { "host:h-1": "e1" },
       quarantined: [],
@@ -743,6 +755,7 @@ async function b7(): Promise<void> {
   const changed = harness({
     hosts: [host("h-1")],
     pull: {
+      assistantOwed: false,
       records: [merged(HOST_TOMBSTONE_KIND, "h-1", host("h-1", { name: "from the remote" }))],
       etags: { "host:h-1": "e1" },
       quarantined: [],
@@ -771,6 +784,7 @@ async function b8(): Promise<void> {
       ],
       etags: {},
       quarantined: [],
+      assistantOwed: false,
       pruned: 1,
       pending: 1,
     },
@@ -835,6 +849,7 @@ async function b10(): Promise<void> {
         },
         merged(HOST_TOMBSTONE_KIND, "h-good", host("h-good")),
       ],
+      assistantOwed: false,
       etags: { "host:h-bad": "e1", "host:h-good": "e2" },
       quarantined: [],
       pruned: 0,
@@ -961,6 +976,7 @@ const droppedRule: Reconciled = {
 async function b13(): Promise<void> {
   console.log("\nB13 - a landed delete releases the forward before dropping the rule");
   const pull: PullReport = {
+    assistantOwed: false,
     records: [droppedRule],
     etags: { "rule:f-1": "e1" },
     quarantined: [],
@@ -1022,6 +1038,7 @@ async function b14(): Promise<void> {
         remoteOnly("workspace", "w-1", { id: "w-1" }),
         remoteOnly(HOST_TOMBSTONE_KIND, "h-9", host("h-9")),
       ],
+      assistantOwed: false,
       etags: { "workspace:w-1": "e1", "host:h-9": "e2" },
       quarantined: [],
       pruned: 0,
@@ -1057,6 +1074,7 @@ async function b14(): Promise<void> {
         },
         remoteOnly(HOST_TOMBSTONE_KIND, "h-9", host("h-9")),
       ],
+      assistantOwed: false,
       etags: { "host:h-7": "e1", "host:h-9": "e2" },
       quarantined: [],
       pruned: 0,
@@ -1087,6 +1105,7 @@ async function b15(): Promise<void> {
     hosts: [host("h-1")],
     etags: { "host:h-1": "e0" },
     pull: {
+      assistantOwed: false,
       records: [merged(HOST_TOMBSTONE_KIND, "h-1", host("h-1"), { republish: true })],
       etags: { "host:h-1": "e1" },
       quarantined: [],
@@ -1140,6 +1159,7 @@ async function b17(): Promise<void> {
     park: true,
     pull: {
       records: [merged(HOST_TOMBSTONE_KIND, "h-bad", host("h-other"))],
+      assistantOwed: false,
       etags: { "host:h-bad": "e1" },
       quarantined: [],
       pruned: 0,
@@ -1218,6 +1238,7 @@ async function b19(): Promise<void> {
     pull: {
       records: [localOnly(HOST_TOMBSTONE_KIND, "h-2", true)],
       etags: {},
+      assistantOwed: false,
       quarantined: [{ name: "deadbeef", reason: "unreadable" }],
       pruned: 0,
       pending: 3,
@@ -1455,6 +1476,7 @@ async function c3(): Promise<void> {
   const account = vaultAccount("k-1", KEY_PRIVATE_KEY_FIELD);
   const mine = new Set<string>(VAULT_KEY_SECRET_FIELDS.map((f) => vaultAccount("k-1", f)));
   const arriving = (secrets?: Record<string, string>): PullReport => ({
+    assistantOwed: false,
     records: [remoteOnly(KEY_TOMBSTONE_KIND, "k-1", landedKey(), secrets)],
     etags: {},
     quarantined: [],
@@ -1511,6 +1533,7 @@ async function c3(): Promise<void> {
       records: [
         merged(KEY_TOMBSTONE_KIND, "k-1", landedKey({ hasPrivateKey: true, name: "renamed" })),
       ],
+      assistantOwed: false,
       etags: {},
       quarantined: [],
       pruned: 0,
@@ -1920,23 +1943,6 @@ async function c10(): Promise<void> {
   const pushed = await pass((h) => h.scheduler.pushNow());
   check("a push touches the settings file", pushed.operations > 0, true);
   check("and every operation in it drops the cache first", pushed.unpaired, []);
-
-  // THE SECOND GUARD, as source text: `src/modules/sync/index.ts` imports a
-  // Tauri surface at the top level, so this suite cannot load it. The settings
-  // window invokes `sync_disable` itself, which empties the session in the Rust
-  // process while this module's memo still names it - so switching sync off and
-  // back on, which is the remedy a user reaches for, would otherwise leave every
-  // later pull answering that nothing is configured for the life of the process.
-  const index = withoutComments(readFileSync(resolve(ROOT, "src/modules/sync/index.ts"), "utf8"));
-  const listener = /listen<SyncRequest>\(SYNC_REQUEST_EVENT, \(e\) => \{([\s\S]*?)\n {2}\}\)/.exec(
-    index,
-  );
-  check("the sync-request listener is there to read", listener !== null, true);
-  check(
-    "and it drops the memo of what the session was opened with",
-    /openedWith = null;/.test(listener?.[1] ?? ""),
-    true,
-  );
 }
 
 async function c11(): Promise<void> {
@@ -1978,7 +1984,278 @@ async function c11(): Promise<void> {
   );
 }
 
+async function quarantinedHost() {
+  // Mirror the Rust pull disposition for a malformed tombstone beside a valid host.
+  const original = host("h");
+  if (original.credential.kind !== "inline") throw new Error("expected inline fixture");
+  original.credential.hasPassword = true;
+  const account = vaultAccount("h", HOST_SSH_PASSWORD_FIELD);
+  const secrets = recordingSecrets({ [account]: "dummy-password" });
+  const h = harness({
+    hosts: [original],
+    hostSecrets: secrets.io,
+    pull: {
+      ...reportOf([localOnly("host", "h", false), remoteOnly("host", "good", host("good"))]),
+      quarantined: [{ name: "opaque", reason: "invalid envelope" }],
+      pending: 1,
+    },
+  });
+  await h.scheduler.pullNow();
+  check("quarantined deletion leaves the host", await h.hosts.findHost("h"), original);
+  check(
+    "quarantined deletion leaves its password",
+    [secrets.deletes, await secrets.io.getAll(HOST_KEYRING_SERVICE, [account])],
+    [[], ["dummy-password"]],
+  );
+  check("valid neighbour lands", (await h.hosts.findHost("good"))?.id, "good");
+}
+
+async function assistantSync() {
+  const id = { kind: "assistant", id: "provider" };
+  const slot = "assistant:provider";
+  const owed = { ...reportOf([]), assistantOwed: true, pending: 1 };
+  const off = harness({ enabled: false, carrySecrets: true });
+  off.scheduler.markDirty([id]);
+  await off.fire();
+  await off.scheduler.pullNow();
+  check("sync off suppresses provider work", off.calls, { pull: 0, push: 0 });
+  const toggle = harness({ pulls: [reportOf([]), owed], dirty: [slot] });
+  await toggle.scheduler.pullNow();
+  check(
+    "carry off skips both directions",
+    [toggle.pulled[0].includeAssistant, toggle.calls.push],
+    [false, 0],
+  );
+  await toggle.settings.writeConfig({ ...DEFAULT_SYNC_CONFIG, enabled: true, carrySecrets: true });
+  await toggle.scheduler.pullNow();
+  check(
+    "re-enable converges with no JS records",
+    [toggle.pulled[1].includeAssistant, toggle.pushed],
+    [true, [{ envelopes: [], etags: {}, includeAssistant: true }]],
+  );
+  const saved = harness({ carrySecrets: true });
+  saved.scheduler.markDirty([id]);
+  await saved.fire();
+  check(
+    "provider edit alone flushes",
+    saved.pushed.map((p) => p.includeAssistant),
+    [true],
+  );
+  const restart = harness({ carrySecrets: true, dirty: [slot], pull: owed });
+  await restart.scheduler.pullNow();
+  check(
+    "dirty and owed count once",
+    [restart.calls.push, (await restart.status()).pending, await restart.dirty()],
+    [1, 0, []],
+  );
+  const failed = harness({
+    carrySecrets: true,
+    pull: owed,
+    push: { etags: {}, failed: [{ ...id, reason: "refused" }] },
+  });
+  await failed.scheduler.pullNow();
+  check(
+    "failed provider stays dirty without immediate retry",
+    [failed.calls.push, (await failed.status()).pending, await failed.dirty()],
+    [1, 1, [slot]],
+  );
+  const broken = harness({ carrySecrets: true, pull: owed });
+  broken.failPush("offline");
+  await broken.scheduler.pullNow();
+  check("provider push rejection stays dirty", await broken.dirty(), [slot]);
+  const stale = harness({
+    carrySecrets: true,
+    dirty: [slot],
+    pull: reportOf([localOnly(id.kind, id.id, true)]),
+  });
+  await stale.scheduler.pullNow();
+  check(
+    "stale provider is reported, not pushed",
+    [stale.calls.push, (await stale.status()).stale],
+    [0, [id]],
+  );
+  const unreadable = harness({
+    carrySecrets: true,
+    dirty: [slot],
+    pull: {
+      ...reportOf([remoteOnly("host", "good", host("good"))]),
+      quarantined: [{ name: "opaque", reason: "refused" }],
+    },
+  });
+  await unreadable.scheduler.pullNow();
+  check(
+    "quarantine does not become a dirty overwrite",
+    [unreadable.calls.push, (await unreadable.hosts.listHosts()).length],
+    [0, 1],
+  );
+  const outage = harness({ carrySecrets: true, dirty: [slot] });
+  outage.failPull("offline");
+  await outage.scheduler.pullNow();
+  check(
+    "failed pull retains the edit without publishing blind",
+    [outage.calls.push, await outage.dirty()],
+    [0, [slot]],
+  );
+  const edit = harness({ carrySecrets: true, park: true });
+  const during = edit.scheduler.pullNow();
+  await settle();
+  edit.scheduler.markDirty([id]);
+  edit.release();
+  await during;
+  check(
+    "a save during pull is not consumed by its snapshot",
+    edit.pushed.map((p) => p.includeAssistant),
+    [true],
+  );
+  const mixed = harness({
+    carrySecrets: true,
+    pull: { ...owed, pending: 2, records: [localOnly("host", "h", false)] },
+    hosts: [host("h")],
+    push: { etags: {}, failed: [{ ...id, reason: "refused" }] },
+  });
+  await mixed.scheduler.pullNow();
+  check("a mixed pull counts only the failed provider", (await mixed.status()).pending, 1);
+  const malformed = harness({ carrySecrets: true });
+  malformed.settingsFile[SYNC_CONFIG_KEY] = {
+    ...DEFAULT_SYNC_CONFIG,
+    enabled: "false",
+    carrySecrets: true,
+  };
+  malformed.scheduler.markDirty([id]);
+  await malformed.fire();
+  await malformed.scheduler.pullNow();
+  check("a malformed enabled flag cannot opt in", malformed.calls, { pull: 0, push: 0 });
+  for (const pass of ["pullNow", "pushNow"] as const) {
+    const suspended = harness({
+      carrySecrets: true,
+      hosts: [host("h")],
+      dirty: [slot, "host:h"],
+    });
+    const list = suspended.hosts.listHosts;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    suspended.hosts.listHosts = async () => {
+      await gate;
+      return list();
+    };
+    const running = suspended.scheduler[pass]();
+    await settle();
+    check(`${pass} waiting before IPC`, suspended.calls, { pull: 0, push: 0 });
+    await suspended.settings.writeConfig({ ...DEFAULT_SYNC_CONFIG, enabled: true });
+    const queued = suspended.scheduler.pullNow();
+    release();
+    await Promise.all([running, queued]);
+    check(
+      `${pass} after saved opt-out keeps hosts only`,
+      [
+        suspended.pushed[0]?.envelopes.map((e) => e.id),
+        [...suspended.pulled, ...suspended.pushed].some((p) => p.includeAssistant),
+      ],
+      [["h"], false],
+    );
+    await suspended.settings.writeConfig({
+      ...DEFAULT_SYNC_CONFIG,
+      enabled: true,
+      carrySecrets: true,
+    });
+    await suspended.scheduler.pullNow();
+    check(`${pass} next enabled pull reconciles`, suspended.pulled.at(-1)?.includeAssistant, true);
+  }
+  const paused = harness({ carrySecrets: true, park: true, pull: owed });
+  const pulling = paused.scheduler.pullNow();
+  await settle();
+  await paused.settings.writeConfig({ ...DEFAULT_SYNC_CONFIG, enabled: true, carrySecrets: false });
+  paused.release();
+  await pulling;
+  check("turning off during pull prevents provider push", paused.calls.push, 0);
+}
+
+async function slowConfigure() {
+  Object.assign(globalThis, { window: { crypto: globalThis.crypto } });
+  mockWindows("main");
+  const config = { ...DEFAULT_SYNC_CONFIG, enabled: true };
+  const opened: boolean[] = [];
+  const pulls: boolean[] = [];
+  const pushes: string[] = [];
+  let release!: () => void;
+  let installed = "";
+  const park = () =>
+    new Promise<void>((resolve) => {
+      release = resolve;
+    });
+  let parked: Promise<void> | undefined = park();
+  mockIPC(
+    async (cmd, args) => {
+      if (cmd === "plugin:path|resolve_directory") return "/mock";
+      if (cmd === "fs_read_file") return { kind: "text", content: JSON.stringify({ config }) };
+      if (cmd === "fs_write_file") return;
+      if (cmd === "secrets_get_all") return ["dummy", "user", "dummy"];
+      if (cmd === "sync_configure") {
+        const { prefix } = (args as { args: { prefix: string } }).args;
+        opened.push(config.carrySecrets);
+        const wait = parked;
+        parked = undefined;
+        await wait;
+        if (prefix !== config.prefix) throw new Error("settings changed");
+        installed = prefix;
+        return;
+      }
+      if (cmd === "sync_push") {
+        pushes.push(installed);
+        return { etags: {}, failed: [] };
+      }
+      if (cmd === "sync_pull") {
+        pulls.push(
+          Boolean(args && "includeAssistant" in args && args.includeAssistant && opened.at(-1)),
+        );
+        return { ...reportOf([]), assistantOwed: config.prefix === "B" };
+      }
+      throw new Error(`unexpected command: ${cmd}`);
+    },
+    { shouldMockEvents: true },
+  );
+  const { startSync } = await import("../src/modules/sync/index");
+  const stop = startSync();
+  await drain();
+  check("configure installed off before invoke resolves", opened, [false]);
+  config.carrySecrets = true;
+  await emit(SYNC_REQUEST_EVENT, "pull");
+  release();
+  await drain();
+  check("late configure cannot overwrite save-on", opened, [false, true]);
+  check("re-enabled pull transfers", pulls, [false, true]);
+
+  // An intervening disable/re-enable can leave every argument identical.
+  parked = park();
+  await emit(SYNC_REQUEST_EVENT, "pull");
+  await drain();
+  check("settings request invalidates a matching memo", opened.length, 3);
+  await emit(SYNC_REQUEST_EVENT, "pull");
+  release();
+  await drain();
+  check("late success cannot restore an invalidated matching memo", opened.length, 4);
+
+  parked = park();
+  markDirty([{ kind: "assistant", id: "provider" }]);
+  await emit(SYNC_REQUEST_EVENT, "push");
+  await drain();
+  check("push waiting for configure", [opened.length, pushes], [5, []]);
+  config.prefix = "B";
+  await emit(SYNC_REQUEST_EVENT, "pull");
+  release();
+  await drain();
+  check("refused configure retries on the queued pull only", [opened.length, pushes], [6, ["B"]]);
+  stop();
+  await settle();
+  clearMocks();
+}
+
 async function main(): Promise<void> {
+  await slowConfigure();
+  await assistantSync();
+  await quarantinedHost();
   await b1();
   await b2b3b4();
   await b5();

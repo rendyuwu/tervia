@@ -64,7 +64,8 @@ pub mod modules;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 use modules::{
-    backup, cli, clipboard, format, fs, git, net, pty, pty_daemon, rdp, secrets, shell, ssh, sync,
+    assistant, backup, cli, clipboard, format, fs, git, net, pty, pty_daemon, rdp, secrets, shell,
+    ssh, sync,
 };
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_window_state::StateFlags;
@@ -761,6 +762,20 @@ pub fn run() {
             net::port_is_open,
             net::http_stream,
             net::http_abort,
+            assistant::assistant_config,
+            assistant::assistant_configure,
+            assistant::assistant_open,
+            assistant::assistant_view,
+            assistant::assistant_mode,
+            assistant::assistant_rules,
+            assistant::assistant_exit,
+            assistant::assistant_images,
+            assistant::assistant_send,
+            assistant::assistant_task,
+            assistant::assistant_end_sharing,
+            assistant::assistant_job,
+            assistant::assistant_close,
+            assistant::assistant_status,
             ssh::ssh_open,
             ssh::ssh_shell_open,
             ssh::ssh_shell_write,
@@ -809,6 +824,13 @@ pub fn run() {
             sync::engine::sync_pull,
             sync::engine::sync_push,
         ])
+        .on_page_load(|webview, payload| {
+            if webview.label() == "main"
+                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
+            {
+                assistant::unload();
+            }
+        })
         .on_window_event(|window, event| {
             // Mirror main-window minimize/restore onto the settings child.
             // Owner-window semantics handle this on Windows; the explicit
@@ -823,6 +845,10 @@ pub fn run() {
             let app = window.app_handle().clone();
             const CHILDREN: [&str; 1] = ["settings"];
             match event {
+                // Tauri routes a window's content webview drops to the window, not the webview.
+                tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) => {
+                    assistant::dropped(paths, position.x, position.y);
+                }
                 // On Windows, minimize arrives as a Resized event (Tauri 2 has
                 // no Minimized variant). Sample the state and mirror it.
                 tauri::WindowEvent::Resized(_) => {
@@ -830,6 +856,9 @@ pub fn run() {
                         return;
                     };
                     let minimized = main.is_minimized().unwrap_or(false);
+                    if minimized {
+                        assistant::suspend();
+                    }
                     for child in CHILDREN {
                         let Some(w) = app.get_webview_window(child) else {
                             continue;
@@ -858,6 +887,7 @@ pub fn run() {
                 // (the quit prompt), and taking the settings window down on a
                 // close the user then cancels would be wrong.
                 tauri::WindowEvent::Destroyed => {
+                    assistant::unload();
                     for child in CHILDREN {
                         if let Some(w) = app.get_webview_window(child) {
                             let _ = w.close();

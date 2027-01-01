@@ -22,3 +22,6 @@ pub const TRIGGER_UPDATE: &str = "tervia:trigger-update";
 /// cannot see it. Emitted only for the `main` label - see the window event
 /// handler in `src-tauri/src/lib.rs` for why only one webview may apply.
 pub const SYNC_FOCUSED: &str = "tervia:sync-focused";
+
+/// Main window: an external provider edit invalidated this generation.
+pub const ASSISTANT_PROVIDER_CHANGED: &str = "tervia:assistant-provider-changed";

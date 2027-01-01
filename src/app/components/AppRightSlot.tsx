@@ -1,3 +1,6 @@
+import { useStore } from "zustand";
+import { AssistantPanel } from "@/modules/assistant/AssistantPanel";
+import { assistant } from "@/modules/assistant/assistantRuntime";
 import { ResizableHandle, ResizablePanel } from "@/components/ui/resizable";
 import {
   isMovableSection,
@@ -93,6 +96,14 @@ export function AppRightSlot({
   openBoardTab,
 }: Props) {
   const sections: StackSection[] = [];
+  const assistantOpen = useStore(assistant.store, (s) => s.visible);
+  if (assistantOpen)
+    sections.push({
+      key: "assistant",
+      title: "SSH assistant",
+      defaultSize: "60%",
+      render: (controls, collapsed) => <AssistantPanel controls={controls} collapsed={collapsed} />,
+    });
 
   if (sshRightOpen) {
     sections.push({
@@ -181,7 +192,12 @@ export function AppRightSlot({
   return (
     <>
       <ResizableHandle withHandle />
-      <ResizablePanel id="right-slot" defaultSize="22%" minSize="18%" maxSize="50%">
+      <ResizablePanel
+        id="right-slot"
+        defaultSize={assistantOpen ? "36%" : "22%"}
+        minSize={assistantOpen ? "28%" : "18%"}
+        maxSize="50%"
+      >
         <div data-section-column="right" className="flex h-full flex-col">
           <SectionStack
             sections={sections}

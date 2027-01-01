@@ -1,3 +1,4 @@
+import type { Provider } from "@/modules/assistant/bridge";
 import type { ImportResult } from "./apply";
 import type { ForeignImportResult, ForeignRefusalReason } from "./foreignImport";
 
@@ -32,6 +33,10 @@ import type { ForeignImportResult, ForeignRefusalReason } from "./foreignImport"
 // whole job is being true, and nothing downstream would ever catch it. Hence the
 // rule here rather than a note there.
 
+function providerLabel(dialect: Provider["protocol"]) {
+  return `SSH assistant provider (${dialect === "openai" ? "OpenAI" : "Anthropic"} compatible)`;
+}
+
 function plural(n: number, noun: string, pluralNoun?: string): string {
   return `${n} ${n === 1 ? noun : (pluralNoun ?? `${noun}s`)}`;
 }
@@ -47,6 +52,7 @@ export function describeExport(counts: {
   identities: number;
   keys: number;
   rules: number;
+  assistant?: Provider["protocol"] | null;
 }): string {
   const parts: string[] = [];
   if (counts.hosts > 0) parts.push(plural(counts.hosts, "host"));
@@ -54,6 +60,7 @@ export function describeExport(counts: {
   if (counts.identities > 0) parts.push(plural(counts.identities, "identity", "identities"));
   if (counts.keys > 0) parts.push(plural(counts.keys, "vault key"));
   if (counts.rules > 0) parts.push(plural(counts.rules, "forward rule"));
+  if (counts.assistant) parts.push(providerLabel(counts.assistant));
   return parts.join(", ");
 }
 
@@ -189,6 +196,10 @@ export function summarize(r: ImportResult): ImportSummary {
   if (identityCount > 0) parts.push(plural(identityCount, "identity", "identities"));
   if (keyCount > 0) parts.push(plural(keyCount, "vault key"));
   if (ruleCount > 0) parts.push(plural(ruleCount, "forward rule"));
+  const problems = [...r.problems];
+  if (r.assistant === "refused")
+    problems.push("The SSH assistant provider could not be restored. Check setup before retrying.");
+  else if (r.assistant) parts.push(providerLabel(r.assistant));
 
   // ONE NUMBER ACROSS THE SIX COLLECTIONS. Each collection already has its own
   // clause for what landed, and a refusal is rare enough that six more clauses
@@ -251,7 +262,7 @@ export function summarize(r: ImportResult): ImportSummary {
   // better.
   return {
     line: `Imported: ${parts.length > 0 ? parts.join(", ") : "nothing"}.`,
-    problems: [...r.problems],
+    problems,
   };
 }
 

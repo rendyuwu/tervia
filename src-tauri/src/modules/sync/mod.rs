@@ -12,7 +12,7 @@
 //! configuration" until a caller has opened one.
 //!
 //! `engine.rs` is where an object key is composed, which `crypto.rs` and
-//! `provider.rs` both decline for their own reasons.
+//! `src-tauri/src/modules/sync/provider.rs` both decline for their own reasons.
 //!
 //! `src-tauri/src/modules/sync/model.rs` and
 //! `src-tauri/src/modules/sync/crypto.rs` are pure, and so is every decision in

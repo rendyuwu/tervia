@@ -3002,6 +3002,7 @@ const ruleCounts = (over: Partial<ImportRuleCounts> = {}): ImportRuleCounts => (
 /** A whole result. Every fixture below is one of these with one or two counters
  *  moved off zero, so each check names exactly the clause it is about. */
 const imported = (over: Partial<ImportResult> = {}): ImportResult => ({
+  assistant: null,
   ssh: hostCounts(),
   rdp: hostCounts(),
   groups: groupCounts(),
@@ -3036,7 +3037,7 @@ check(
 );
 // UNREACHABLE THROUGH THE DIALOG, and asserted as such rather than left to be
 // discovered: `buildBackup` throws "There is nothing saved to export" when all
-// five are empty, so no caller can render the empty string this returns. Pinned
+// five are empty and no provider exists, so no caller sees an empty line. Pinned
 // because the emptiness refusal is one edit from being narrowed back to hosts
 // alone - which `[export source]` catches - and this says what the narrowing
 // would then put on screen.
@@ -3932,9 +3933,12 @@ const emptinessGuard = ifsIn(buildFn).find(
     s.expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken,
 );
 check(
-  "and refuses to export only when every one of the five is empty",
+  "and refuses to export only when all five are empty and no provider was sealed",
   emptinessGuard ? andOperands(emptinessGuard.expression) : ["(no conjunction at all)"],
-  ["hosts", "groups", "identities", "keys", "rules"].map((c) => squash(`${c}.length === 0`)),
+  [
+    ...["hosts", "groups", "identities", "keys", "rules"].map((c) => squash(`${c}.length === 0`)),
+    squash("assistant === null"),
+  ],
 );
 // COUNTED: `.find` above picks the FIRST `if` inside `buildFn` whose condition
 // is an `&&` chain, so a decoy conjunction earlier in the same body would be
@@ -4008,7 +4012,7 @@ function declaredType(program: ts.Program, fileName: string, name: string): ts.T
 }
 
 /** What counts as a leaf on sight: a number, a string, a boolean, or a literal
- *  of one. `ImportResult` is all numbers today; the rest are here so a field of
+ *  of one. The nullable provider result is one leaf too. A field of
  *  an ordinary shape added by a later build is classified rather than reported as
  *  a mystery. */
 const SCALAR_LEAF =
@@ -4056,7 +4060,12 @@ function leavesOf(checker: ts.TypeChecker, type: ts.Type): { leaves: string[]; r
         continue;
       }
       const pt = checker.getTypeOfSymbolAtLocation(prop, decl);
-      if (pt.flags & SCALAR_LEAF) {
+      if (
+        pt.flags & SCALAR_LEAF ||
+        (path === "assistant" &&
+          pt.isUnion() &&
+          pt.types.every((t) => t.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.Null)))
+      ) {
         leaves.push(path);
       } else if (checker.isArrayType(pt) || checker.isTupleType(pt)) {
         leaves.push(path);
@@ -4168,7 +4177,7 @@ const walk = importResultType
 // that found nothing would report a perfect partition. Thirty-two is counted off
 // the type by hand - four each for `ssh` and `rdp`, five for `groups`, six for
 // `identities`, four for `keys`, four for `rules`, and five at the top level.
-check("the walk found all thirty-two of ImportResult's leaves", walk.leaves.length, 32);
+check("the walk found all thirty-three of ImportResult's leaves", walk.leaves.length, 33);
 check("and refused none of them", walk.refused, []);
 // BOTH DIRECTIONS OF THE WALK, on the real type this time: a field known to be
 // read, a field known NOT to be, the array leaf, and - the one that pins the
@@ -4218,12 +4227,11 @@ const unsaid = [...IMPORT_FIELDS_LEFT_UNSAID].sort();
 // THE SECOND VACUITY GUARD, on the other half of the partition: a derivation that
 // returned nothing would make every filter below empty just as an empty walk
 // would, and an empty read set makes `IMPORT_FIELDS_LEFT_UNSAID` look like the
-// whole answer. Both halves against measured numbers - twenty-six read, six left
-// unsaid, which is thirty-two.
+// whole answer. Check both halves against measured numbers.
 check(
-  "twenty-six fields are read off summarize's own expressions, and six are listed as not read",
+  "twenty-seven fields are read off summarize's own expressions, and six are listed as not read",
   [read.length, unsaid.length, read.length + unsaid.length],
-  [26, 6, 32],
+  [27, 6, 33],
 );
 // BOTH DIRECTIONS, fed one field known to be read and one known not to be. The
 // second is the half that matters: it is what says the derivation distinguishes,
@@ -4252,7 +4260,7 @@ check(
   [],
 );
 // A field cannot be both. Without this the two halves could overlap and their
-// lengths still sum to thirty-two while some leaf sat in neither.
+// lengths still sum to the expected total while some leaf sat in neither.
 check(
   "the two halves are disjoint, so the arithmetic above means what it says",
   read.filter((f) => unsaid.includes(f)),

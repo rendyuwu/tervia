@@ -77,9 +77,10 @@ async function invoke(cmd: string, args: Record<string, unknown> = {}): Promise<
     case "ssh_shell_open": {
       const id = channels.length + 1;
       channels.push({ id: (args.onEvent as { id: number }).id, index: 0 });
-      if (!holdShell) return id;
-      return new Promise<number>((resolve, reject) => {
-        shellOpen = { finish: () => resolve(id), reject };
+      const reply = { shellId: id, binding: `shell-${id}` };
+      if (!holdShell) return reply;
+      return new Promise<typeof reply>((resolve, reject) => {
+        shellOpen = { finish: () => resolve(reply), reject };
       });
     }
     case "ssh_forward_open":
@@ -185,6 +186,8 @@ try {
   attach();
   await tick();
   assert.equal(s.sshStatus.kind, "connected");
+  assert.deepEqual(s.sshBinding, { sessionId: 1, shellId: 1, leafId, binding: "shell-1" });
+  assert.ok(!("binding" in s.sshStatus));
   bytes.length = 0;
   data(printed);
   data(printed);
@@ -279,6 +282,7 @@ try {
   canceled.finish();
   await canceled.settled;
   assert.equal(s.pty, null, "a cancelled opening must not install a dead PTY");
+  assert.equal(s.sshBinding, undefined);
   assert.equal(s.sshStatus.kind, "disconnected");
   assert.equal(live(), undefined);
   assert.equal(opens.length, 7, "a shell that exited during opening does not bind its queued URL");
@@ -326,7 +330,8 @@ try {
   assert.equal(opens.length, bindCount + 1, "the replacement rediscovers the identical URL");
   assert.equal(opens[bindCount].id, sessionId, "only the replacement claims the new bind");
   await resolve(opens[bindCount], 39007, 7);
-  const replacement = { pty: s.pty, status: status(), action: live() };
+  const replacement = { pty: s.pty, status: status(), action: live(), binding: s.sshBinding };
+  assert.ok(replacement.binding);
   assert.equal(replacement.status.kind, "connected");
   assert.equal(replacement.action?.url, local.replace("39001", "39007"));
   data(newer, droppedChannel);
@@ -335,6 +340,7 @@ try {
   mock.timers.tick(10_000);
   await tick();
   assert.equal(s.pty, replacement.pty);
+  assert.equal(s.sshBinding, replacement.binding);
   assert.equal(s.sshStatus, replacement.status);
   assert.equal(live(), replacement.action);
   assert.equal(opens.length, bindCount + 1, "no bind for the dead claim after its reply");

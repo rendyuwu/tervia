@@ -128,6 +128,8 @@ export type Session = {
   sshUrlForwards: ReturnType<typeof createSshUrlForwards> | null;
   /** Latest emitted SSH status. */
   sshStatus: SshStatus;
+  /** Main document only. Never include this in mirrored status. */
+  sshBinding?: { sessionId: number; shellId: number; leafId: number; binding: string };
   /**
    * ProxyJump chain for this leaf, in connect order, rebuilt on every open (so
    * an edited chain is picked up on reconnect). Attached to every status this

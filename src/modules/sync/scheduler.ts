@@ -194,6 +194,8 @@ type Sorted = {
   rules: RemoteLanding<ForwardRule>[];
 };
 
+const ASSISTANT_SLOT = etagSlot("assistant", "provider");
+
 export function createScheduler(io: SchedulerIo): SyncScheduler {
   if (io.label !== "main") return INERT;
 
@@ -564,10 +566,15 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    * Returns the slots that did not land, so the caller can put their dirty
    * marks back.
    */
-  async function publish(envelopes: Envelope[]): Promise<PushFailure[]> {
-    if (envelopes.length === 0) return [];
+  async function publish(envelopes: Envelope[], includeAssistant: boolean): Promise<PushFailure[]> {
+    if (envelopes.length === 0 && !includeAssistant) return [];
     const etags = await io.settings.readEtags();
-    const report = await io.commands.push(envelopes, etags);
+    if (includeAssistant) {
+      const saved = await io.settings.readConfig();
+      includeAssistant = saved.enabled === true && saved.carrySecrets === true;
+      if (!includeAssistant && envelopes.length === 0) return [];
+    }
+    const report = await io.commands.push(envelopes, etags, includeAssistant);
     const next = { ...etags, ...report.etags };
     for (const failure of report.failed) delete next[etagSlot(failure.kind, failure.id)];
     await io.settings.writeEtags(next);
@@ -580,7 +587,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
     // change event for it - `SyncSettingsStore` drops its cache on every call
     // for that reason, so nothing is needed here beyond reading it each pass.
     const config = await io.settings.readConfig();
-    if (!config.enabled) return;
+    if (config.enabled !== true) return;
     // Stamped here as well as in `onFocus`, so a pull from any other entry
     // point also costs the rate limit rather than leaving the next focus free
     // to start a second one on top of it.
@@ -602,13 +609,24 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
      * sync is broken.
      */
     let found: Pick<SyncStatus, "lastPullAt" | "pending" | "quarantine" | "stale"> | null = null;
+    let assistantTaken = false;
     try {
       await io.openSession?.(config);
       const [envelopes, etags] = await Promise.all([
         localEnvelopes(config),
         io.settings.readEtags(),
       ]);
-      const report = await io.commands.pull(envelopes, etags);
+      // Rust always reconciles this slot, even with a cached etag. Consume only marks
+      // preceding the snapshot so a later Save still gets its own flush.
+      await hydrate();
+      const saved = await io.settings.readConfig();
+      assistantTaken = dirty.delete(ASSISTANT_SLOT);
+      const includeAssistant =
+        config.carrySecrets === true && saved.enabled === true && saved.carrySecrets === true;
+      const report = await io.commands.pull(envelopes, etags, includeAssistant);
+      assistantTaken = false;
+      const assistantOwed = includeAssistant && report.assistantOwed;
+      if (assistantOwed) dirty.add(ASSISTANT_SLOT);
       const { sorted, dropped } = sort(report.records, config);
       const refusals = [...dropped, ...(await apply(sorted))];
       // AFTER the apply and OUTSIDE it: the correction is a local edit through
@@ -644,7 +662,8 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
           if (mine) owed.push(mine);
         }
       }
-      const failed = await publish(owed);
+      // The Rust-only slot goes through the dirty flush once, with fresh settings.
+      const failed = await publish(owed, false);
       // A record the reconcile says the remote is missing and the push did not
       // place is still owed, so it goes back on the dirty set - which is
       // durable, so it also survives the window closing.
@@ -655,7 +674,10 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
         // reconcile found minus what this pass just gave it, and reporting the
         // pre-push number leaves the settings window showing work that is
         // already done until the next pull.
-        pending: Math.max(0, report.pending - (owed.length - failed.length)),
+        pending: Math.max(
+          0,
+          report.pending - Number(assistantOwed) - (owed.length - failed.length),
+        ),
         quarantine: report.quarantined,
         stale: report.records
           .filter((r) => r.outcome === "localOnly" && r.stale)
@@ -663,6 +685,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       };
       error = failed[0]?.reason ?? applyError;
     } catch (e) {
+      if (assistantTaken) dirty.add(ASSISTANT_SLOT);
       error = e instanceof Error ? e.message : String(e);
     }
     // THE PULL IS ALSO THE FLUSH, and it runs BEFORE the one status write: a
@@ -670,7 +693,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
     // it, because an etag-skipped object hides this device's local edit from the
     // reconcile entirely. Its error folds into the same write rather than
     // arriving in a second one that would put a `null` over this one.
-    const pushError = await runPush();
+    const pushError = await runPush(found !== null);
     // A PULL THAT FAILED REPORTS ONLY THAT. Leaving the previous pull's counts
     // in place is the honest reading - they are the last thing this device
     // actually learned - and stamping a fresh `lastPullAt` over them would say
@@ -685,7 +708,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    * calling this, and a second status write here would put its own `null` over
    * the error the pull just recorded.
    */
-  async function runPush(): Promise<string | null> {
+  async function runPush(allowAssistant = true): Promise<string | null> {
     // EVERYTHING THAT TOUCHES THE SET IS INSIDE THE TRY, including the write
     // that records the removal. The removal happens in memory first, so a
     // throw between it and the write would leave those slots gone from memory
@@ -706,13 +729,16 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       // before its own await was evaluated, and a mark made while it was in
       // flight would land in neither the snapshot nor the set afterwards. Gone
       // from memory and disk both, with no error and a pending count of zero.
-      for (const slot of dirty) taken.add(slot);
+      for (const slot of dirty) {
+        if (slot !== ASSISTANT_SLOT || allowAssistant) taken.add(slot);
+      }
       for (const slot of taken) dirty.delete(slot);
+      if (config.carrySecrets !== true) taken.delete(ASSISTANT_SLOT);
       // Taken whether or not sync is on: marks accumulated while it was off
       // describe an inventory the remote has never seen, and the pull that
       // follows enabling it publishes the whole of it anyway.
       await persistDirty();
-      if (!config.enabled || taken.size === 0) return null;
+      if (config.enabled !== true || taken.size === 0) return null;
       // A push can be the FIRST thing a session does - a pull that returned
       // early, then an edit - so it opens the session too rather than assuming
       // the pull already did.
@@ -724,7 +750,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       const envelopes = (await localEnvelopes(config, taken)).filter((e) =>
         taken.has(etagSlot(e.kind, e.id)),
       );
-      const failed = await publish(envelopes);
+      const failed = await publish(envelopes, taken.has(ASSISTANT_SLOT));
       for (const failure of failed) dirty.add(etagSlot(failure.kind, failure.id));
       await persistDirty();
       // Counted down by what this pass placed, the way the pull's own figure

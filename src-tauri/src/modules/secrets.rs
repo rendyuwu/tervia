@@ -52,6 +52,35 @@ use tauri::Manager;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 type SecretMap = HashMap<String, Zeroizing<String>>;
 
+fn public_service(service: &str) -> Result<(), String> {
+    match service {
+        "tervia-hosts" | "tervia-vault" | "tervia-sync" | "tervia-ssh" | "tervia-rdp" => Ok(()),
+        _ => Err("invalid secret service".into()),
+    }
+}
+
+#[test]
+fn assistant_privacy_services() {
+    for service in [
+        "tervia-assistant",
+        "tervia-assistant-dev",
+        "tervia-vault::",
+        "tervia-hosts\0",
+        "",
+    ] {
+        assert!(public_service(service).is_err());
+    }
+    for service in [
+        "tervia-hosts",
+        "tervia-vault",
+        "tervia-sync",
+        "tervia-ssh",
+        "tervia-rdp",
+    ] {
+        assert!(public_service(service).is_ok());
+    }
+}
+
 #[derive(Default)]
 pub struct SecretsState {
     /// One writer at a time, and the read-modify-write a mutation performs.
@@ -106,11 +135,11 @@ fn store_path(app: &AppHandle) -> Result<PathBuf, String> {
 #[cfg(target_os = "linux")]
 fn read_store(app: &AppHandle) -> Result<SecretMap, String> {
     let path = store_path(app)?;
-    if !path.exists() {
+    if !path.try_exists().map_err(|_| "secret store unavailable")? {
         return Ok(SecretMap::new());
     }
     let bytes = Zeroizing::new(fs::read(&path).map_err(|e| e.to_string())?);
-    serde_json::from_slice::<SecretMap>(&bytes).map_err(|e| e.to_string())
+    serde_json::from_slice::<SecretMap>(&bytes).map_err(|_| "invalid secret store".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -206,15 +235,15 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
 #[cfg(target_os = "windows")]
 fn read_store(app: &AppHandle) -> Result<SecretMap, String> {
     let path = store_path(app)?;
-    if !path.exists() {
+    if !path.try_exists().map_err(|_| "secret store unavailable")? {
         return Ok(SecretMap::new());
     }
     let cipher = fs::read(&path).map_err(|e| e.to_string())?;
     if cipher.is_empty() {
-        return Ok(SecretMap::new());
+        return Err("invalid secret store".into());
     }
     let plain = dpapi_unprotect(&cipher)?;
-    serde_json::from_slice::<SecretMap>(&plain).map_err(|e| e.to_string())
+    serde_json::from_slice::<SecretMap>(&plain).map_err(|_| "invalid secret store".into())
 }
 
 #[cfg(target_os = "windows")]
@@ -418,6 +447,7 @@ pub(crate) fn read_secret(
     service: &str,
     account: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
+    public_service(service)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let k = key(service, account);
@@ -472,6 +502,9 @@ pub(crate) fn write_secrets(
     state: &SecretsState,
     entries: &[(&str, &str, &str)],
 ) -> Result<(), String> {
+    for (service, _, _) in entries {
+        public_service(service)?;
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         // Store and file under ONE lock acquisition: see `commit_store`. Two
@@ -547,6 +580,7 @@ pub async fn secrets_delete(
     service: String,
     account: String,
 ) -> Result<(), String> {
+    public_service(&service)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let k = key(&service, &account);
@@ -583,6 +617,7 @@ pub async fn secrets_get_all(
     service: String,
     accounts: Vec<String>,
 ) -> Result<Vec<Option<Zeroizing<String>>>, String> {
+    public_service(&service)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         let primary = with_store(&app, &state, |m| {
@@ -690,6 +725,7 @@ pub async fn secrets_list(
     state: tauri::State<'_, SecretsState>,
     service: String,
 ) -> Result<Vec<String>, String> {
+    public_service(&service)?;
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
         with_store(&app, &state, |m| accounts_under(m, &service))
@@ -784,6 +820,7 @@ pub async fn secrets_copy(
     to_service: String,
     to_account: String,
 ) -> Result<bool, String> {
+    public_service(&to_service)?;
     let value = read_secret(&app, &state, &from_service, &from_account)?;
     match plan_copy(
         value.as_deref().map(String::as_str),
@@ -795,6 +832,62 @@ pub async fn secrets_copy(
         CopyPlan::Write(v) => {
             write_secret(&app, &state, &to_service, &to_account, v)?;
             Ok(true)
+        }
+    }
+}
+
+const ASSISTANT: &str = if cfg!(debug_assertions) {
+    "tervia-assistant-dev"
+} else {
+    "tervia-assistant"
+};
+
+impl SecretsState {
+    pub(crate) fn assistant_profile(
+        &self,
+        _app: &AppHandle,
+    ) -> Result<Option<Zeroizing<String>>, ()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            with_store(_app, self, |m| m.get(&key(ASSISTANT, "profile")).cloned()).map_err(|_| ())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match entry(ASSISTANT, "profile").map_err(|_| ())?.get_password() {
+                Ok(v) => Ok(Some(Zeroizing::new(v))),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(_) => Err(()),
+            }
+        }
+    }
+
+    pub(crate) fn set_assistant_profile(
+        &self,
+        _app: &AppHandle,
+        value: Option<Zeroizing<String>>,
+    ) -> Result<(), ()> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            commit_store(_app, self, |m| {
+                let k = key(ASSISTANT, "profile");
+                if let Some(v) = value {
+                    m.insert(k, v);
+                } else {
+                    m.remove(&k);
+                }
+            })
+            .map_err(|_| ())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let e = entry(ASSISTANT, "profile").map_err(|_| ())?;
+            match value {
+                Some(v) => e.set_password(&v).map_err(|_| ()),
+                None => match e.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(_) => Err(()),
+                },
+            }
         }
     }
 }

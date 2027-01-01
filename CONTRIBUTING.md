@@ -42,7 +42,8 @@ installers for every OS on each PR.
 ## Scope
 
 - Yes: bug fixes, SSH, RDP, forwarding, SFTP, backup and sync, the local workspace they need.
-- No: telemetry, AI features, an extension API, an in-app browser, a default sync server, hardcoded credentials.
+- No: telemetry, AI features outside the opt-in SSH assistant, an extension API, an in-app browser, a default sync server, hardcoded credentials.
+- Assistant changes: run `pnpm verify assistant`, then `cargo test --locked assistant` and `cargo test --locked ssh::jobs` in `src-tauri`. On Linux with a disposable OpenSSH server, run `cargo test --locked assistant_live -- --ignored --test-threads=1`. Use loopback mocks, not real keys or paid providers. Check native default denial, keyboard and screen reader access, narrow layouts, Exit during review, Stop after reload and attachment isolation on installed clients. Never put credentials, screenshots of private data or raw provider payloads in reports.
 - Big dependency for a small win: no. Prefer nothing that adds a background thread, a poll loop or an unbounded buffer.
 
 ## Security

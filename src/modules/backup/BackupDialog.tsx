@@ -130,13 +130,13 @@ export function BackupDialog({ open, onOpenChange, mode }: Props) {
       {/* The `X` goes with the gate rather than sitting there inert: a control
           that is visible and silently does nothing is the same dead end the
           refused Escape would be if it were the only half that shipped. */}
-      <DialogContent className="sm:max-w-md" showCloseButton={!busy}>
+      <DialogContent className="max-h-[95vh] overflow-y-auto sm:max-w-md" showCloseButton={!busy}>
         <DialogHeader>
           <DialogTitle>{isExport ? "Export backup" : "Import backup"}</DialogTitle>
           <DialogDescription>
             {isExport
-              ? "Writes every saved host, host group, vault identity, vault key and forward rule, and their stored credentials, to one encrypted file. Keep the passphrase: without it the file cannot be read, and there is no recovery."
-              : "Merges the hosts, host groups, vault identities, vault keys and forward rules in the file into what is already saved, matching on id. Nothing is deleted."}
+              ? "Encrypts every host, host group, vault identity, vault key and forward rule, their stored credentials and the SSH assistant provider with its API key, even if sync is off. Keep the passphrase. There is no recovery."
+              : "Merges hosts, host groups, vault identities, vault keys and forward rules by id. Nothing is deleted from these lists. An included SSH assistant provider and API key replace local setup and close the chat. Permissions stay local. Only import backups you trust."}
           </DialogDescription>
         </DialogHeader>
 
