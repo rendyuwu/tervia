@@ -46,8 +46,8 @@ Tauri 2: a Rust backend and one webview, no Electron. No telemetry.
 
 **Backup and sync**
 
-- Encrypted backup: hosts, groups, vault, forward rules and their secrets in one passphrase-sealed `.tervia-backup` file.
-- End-to-end encrypted sync over S3-compatible storage or WebDAV. Off by default. Private key bodies sync only if you opt in.
+- Encrypted backup: hosts, groups, vault, forward rules, stored credentials and the SSH assistant provider with its API key in one passphrase-sealed `.tervia-backup` file. This works even with sync off. Import replaces the provider only if the file includes one. Older v3 readers skip it.
+- End-to-end encrypted sync over S3-compatible storage or WebDAV is off by default. With Sync on, **Carry private key bodies and the SSH assistant provider with its API key** controls both sending and receiving. Your saved switch value still applies, now to both. Turn it off and save on every device before choosing **Remove from the remote**. Older versions cannot remove the provider object.
 
 **Local workspace**
 
@@ -59,8 +59,54 @@ Tauri 2: a Rust backend and one webview, no Electron. No telemetry.
 - Themes, rebindable shortcuts, Command Palette (`Mod+Shift+P`, `@` for files).
 
 Secrets are stored per platform: macOS Keychain, a DPAPI-encrypted file on
-Windows, a plaintext mode-0600 file on Linux. What does not work yet:
-[KNOWN-LIMITS.md](KNOWN-LIMITS.md).
+Windows, a plaintext mode-0600 file on Linux. This includes the SSH assistant
+profile and API key. See [known limits](KNOWN-LIMITS.md).
+
+## SSH assistant
+
+Select a connected POSIX SSH terminal in the main window. Open **SSH assistant**,
+choose **Initialize**, then **Set up provider**. There is no default provider.
+In the native window enter an OpenAI-compatible Chat Completions or
+Anthropic-compatible Messages API root (including the version), authentication
+and exact model ID. **List models** and **More** each request one page from
+that provider with the selected credential. You can skip both and type an ID.
+**Provider default** omits reasoning effort. An explicit effort can cost more
+and take longer. A successful response does not prove the model used it.
+
+Check the provider after import or sync. Changing it closes the chat, but
+never starts one or contacts the provider. Permissions, chats and images do
+not transfer. **Forget provider** keeps local rules and syncs the removal
+when both switches are on. The newest change wins. A device offline for more
+than 90 days can bring an old provider back. Resetting locked storage can
+remove local rules and is not a synced deletion.
+
+Choose **Start SSH chat**. Use **Mode** above the message box:
+
+- **Read** rejects new commands. All modes can read or stop this chat's jobs,
+  read an explicitly attached terminal excerpt and suggest a line as text.
+- **Ask** (default) requires native approval for each exact command and directory.
+- **Auto** runs exact allowed combinations from **Manage permission rules**.
+  An Ask exception wins over Allow. A different directory, spacing or quoting
+  requires approval. Exact blocks apply in every mode.
+- **YOLO** bypasses command prompts for the chat. It can change or destroy data,
+  disrupt services and disclose secrets with the SSH account's permissions.
+  Avoid production. Prefer isolated staging or a dedicated host. This is not
+  a sandbox. Verify the target, type it and accept responsibility to enable it.
+
+Type a message. Optionally include a terminal snapshot or add PNG/JPEG files by
+picker, drop or Ctrl+V in the composer. Check previews and remove unwanted
+images. Use Tab and Shift+Tab to move between controls. **Send** starts a
+single task; review sharing in the native window. Images are resent on that
+task's follow-ups, not future messages. The provider may cache or retain data
+and charge for writes. Cache savings are not guaranteed. Usage is for the latest
+request, not a bill. See [what leaves the device](SECURITY.md#ssh-assistant).
+
+Sharing and the selected mode can persist between messages without a time
+limit. **Pause** revokes sharing. After switching views, resume the original
+terminal, then use **Continue** and review sharing again. An interrupted
+request can be billed twice. **Cancel** ends the task. **Exit YOLO** returns
+to the saved mode. Neither stops a running command. Use **Stop** separately
+and verify the remote state. Stop is not undo.
 
 ## Install
 
@@ -115,7 +161,8 @@ Fork of [TEDI](https://github.com/IlhamriSKY/TEDI) `v0.4.22` by
 backend, terminal and editor; TEDI gave SSH, SFTP, port forwarding and the
 encrypted backup. Tervia drops TEDI's AI agent, extension system, in-app
 browser, Source Control panel and task scheduler, and is maintained
-independently. Git history is intact back to both.
+independently. The opt-in SSH assistant is a separate implementation.
+Git history is intact back to both.
 
 ## License
 

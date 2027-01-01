@@ -7,6 +7,7 @@
  * `useTerminalSession` hook stays a thin binding layer over these functions.
  */
 
+import { assistant } from "@/modules/assistant/assistantRuntime";
 import { writeClipboardText } from "@/lib/clipboard";
 import { buildContentFontFamily } from "@/lib/fonts";
 import { usePreferencesStore } from "@/modules/settings/preferences";
@@ -744,6 +745,7 @@ export function attachSession(
 }
 
 export function detachSession(leafId: number): void {
+  if (assistant.owns(leafId)) void assistant.suspend();
   const s = sessions.get(leafId);
   if (!s) return;
   s.observer?.disconnect();
@@ -760,6 +762,7 @@ export function detachSession(leafId: number): void {
 }
 
 export function disposeSession(leafId: number): void {
+  if (assistant.owns(leafId)) void assistant.close();
   const s = sessions.get(leafId);
   if (!s) return;
   s.disposed = true;

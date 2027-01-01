@@ -1,3 +1,4 @@
+use crate::modules::sync::engine::{settings_path, SyncState, SETTINGS_FILE};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -324,10 +325,25 @@ fn fs_read_file_portion_inner(
 /// Atomic write: stage into a sibling temp file, then rename over the target.
 /// Prevents a partial write from leaving a half-saved file on crash/power loss.
 #[tauri::command]
-pub async fn fs_write_file(path: String, content: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || fs_write_file_inner(path, content))
-        .await
-        .map_err(|e| format!("fs_write_file join error: {e}"))?
+pub async fn fs_write_file(
+    webview: tauri::Webview,
+    state: tauri::State<'_, SyncState>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let state = state.inner().clone();
+    let settings = webview.label() == "settings";
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = Path::new(&path);
+        if target.file_name().is_some_and(|name| name == SETTINGS_FILE)
+            && settings_path().as_deref() == Some(target)
+        {
+            return state.write_settings(target, &content, settings);
+        }
+        fs_write_file_inner(path, content)
+    })
+    .await
+    .map_err(|e| format!("fs_write_file join error: {e}"))?
 }
 
 fn fs_write_file_inner(path: String, content: String) -> Result<(), String> {

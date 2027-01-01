@@ -242,12 +242,16 @@ export async function openSshForSession(
     if (tabReleased) return;
     tabReleased = true;
     urlForwards.release();
-    if (s.sshUrlForwards === urlForwards) s.sshUrlForwards = null;
+    if (s.sshUrlForwards === urlForwards) {
+      s.sshUrlForwards = null;
+      delete s.sshBinding;
+    }
     detachForwards?.();
     detachForwards = null;
   };
 
   const claim = await openShellForConnection(hostId, {
+    leafId: s.leafId,
     promptForHostKey: true,
     cols,
     rows,
@@ -285,7 +289,9 @@ export async function openSshForSession(
     void claim.close().catch(() => {});
     return null;
   }
-  urlForwards.start(claim.sessionId);
+  const { binding, sessionId, shellId } = claim;
+  if (binding) s.sshBinding = { binding, sessionId, shellId, leafId: s.leafId };
+  urlForwards.start(sessionId);
   writeSshBanner(s, `\x1b[2m[tervia] server key ${claim.fingerprint}\x1b[0m\r\n`);
   void markConnected(hostId, claim.fingerprint).catch(() => {});
   s.sshReconnectAttempts = 0;

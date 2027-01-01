@@ -61,7 +61,7 @@ fn is_metadata_hostname(host: &str) -> bool {
     host == "metadata.google.internal" || host == "metadata"
 }
 
-fn redirect_host_blocked(url: &url::Url) -> bool {
+pub(crate) fn redirect_host_blocked(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(v4)) => ip_is_link_local(std::net::IpAddr::V4(v4)),
         Some(url::Host::Ipv6(v6)) => ip_is_link_local(std::net::IpAddr::V6(v6)),
@@ -79,6 +79,12 @@ fn redirect_host_blocked(url: &url::Url) -> bool {
 /// the backend rather than the webview.
 pub(crate) async fn reject_metadata_ssrf(url: &str) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|_| "invalid url".to_string())?;
+    vetted_addresses(&parsed).await.map(|_| ())
+}
+
+pub(crate) async fn vetted_addresses(
+    parsed: &url::Url,
+) -> Result<Vec<std::net::SocketAddr>, String> {
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(format!("blocked: unsupported url scheme '{scheme}'"));
@@ -87,6 +93,10 @@ pub(crate) async fn reject_metadata_ssrf(url: &str) -> Result<(), String> {
         .host_str()
         .ok_or_else(|| "url has no host".to_string())?
         .to_string();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
     let host_l = host.to_ascii_lowercase();
     // These hostnames resolve into the metadata range; refuse them by name too.
     if is_metadata_hostname(&host_l) {
@@ -99,17 +109,17 @@ pub(crate) async fn reject_metadata_ssrf(url: &str) -> Result<(), String> {
         use std::net::ToSocketAddrs;
         (host.as_str(), port)
             .to_socket_addrs()
-            .map(|it| it.map(|a| a.ip()).collect::<Vec<std::net::IpAddr>>())
+            .map(|it| it.collect::<Vec<_>>())
     })
     .await
     .map_err(|e| format!("dns task failed: {e}"))?
     .map_err(|e| format!("dns resolve failed: {e}"))?;
-    for ip in ips {
-        if ip_is_link_local(ip) {
+    for addr in &ips {
+        if ip_is_link_local(addr.ip()) {
             return Err("blocked: link-local / cloud-metadata address".to_string());
         }
     }
-    Ok(())
+    Ok(ips)
 }
 
 /// Only covers a host that silently drops packets; loopback answers or refuses

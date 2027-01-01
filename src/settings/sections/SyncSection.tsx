@@ -588,13 +588,13 @@ export function SyncSection() {
         )}
 
         <SettingRow
-          title="Carry private key bodies"
-          description="Off means this device neither publishes a private key body nor accepts one that arrives, in both directions at once. On, key bodies travel with the identities that own them, encrypted with the passphrase above."
+          title="Carry private key bodies and the SSH assistant provider with its API key"
+          description="Your saved choice now covers both. With both switches on, this device sends and accepts both, encrypted with your sync passphrase. The newest provider change wins, including Forget. Replacement closes the chat. Permissions stay local. Turn this off and save to stop both directions. Backups are separate."
         >
           <Switch
             checked={config.carrySecrets}
             onCheckedChange={onToggleCarry}
-            aria-label="Carry private key bodies"
+            aria-label="Carry private key bodies and the SSH assistant provider with its API key"
           />
         </SettingRow>
         {offerPurge ? (
@@ -603,21 +603,19 @@ export function SyncSection() {
             className="border-border/60 bg-card flex flex-col gap-2 rounded-lg border px-3 py-2.5"
           >
             <span className="text-[11.5px] font-semibold">
-              Note: key bodies already on the remote are still there
+              Private key bodies and the SSH assistant provider with its API key may still be on the
+              remote
             </span>
             <span className="text-muted-foreground text-[10.5px] leading-relaxed">
-              Turning this off stops new bodies going out from this device. It does not touch the
-              ones already published, because a reconcile never merges key bodies - it keeps the
-              winning record's and discards the loser's. Removing them is a separate pass over the
-              stored objects.
+              Turning this off does not remove published copies. Removal affects remote storage
+              only. Older Tervia versions cannot remove the provider object.
             </span>
             {/* Stated because it is the difference between a removal that holds
                 and one that silently does not, and the user is the only one who
                 can tell which they have. */}
             <span className="text-muted-foreground text-[10.5px] leading-relaxed">
-              Turn this off on every device that syncs before removing them. A device still carrying
-              key bodies holds the only copy of what was stripped, so its next reconcile publishes
-              them again.
+              Turn this off and save on every device before removal. Otherwise a device can publish
+              its copy again.
             </span>
             <div className="flex items-center gap-2">
               <Button
@@ -631,7 +629,7 @@ export function SyncSection() {
                 disabled={busy || !config.enabled}
                 onClick={() => void onPurge()}
               >
-                Remove published key bodies
+                Remove from the remote
               </Button>
               {!config.enabled ? (
                 <span className="text-muted-foreground text-[10.5px]">
@@ -640,7 +638,9 @@ export function SyncSection() {
               ) : null}
               {purged !== null ? (
                 <span className="text-muted-foreground text-[10.5px]">
-                  Removed key bodies from {purged} object{purged === 1 ? "" : "s"}.
+                  Removed private key bodies or the SSH assistant provider from {purged} remote
+                  object{purged === 1 ? "" : "s"}. If an upload just failed or timed out, run
+                  removal again after the server finishes processing it.
                 </span>
               ) : null}
             </div>
@@ -724,8 +724,8 @@ export function SyncSection() {
           <div className="border-border/60 bg-card flex flex-col gap-1.5 rounded-lg border px-3 py-2.5">
             <span className="text-[12.5px] font-medium">Unreadable remote objects</span>
             <span className="text-muted-foreground text-[10.5px] leading-relaxed">
-              These could not be decrypted or parsed, so they were left alone. A wrong passphrase on
-              one device is the usual cause. Nothing here is deleted.
+              These could not be read or applied. Check the sync passphrase and local credential
+              storage before pulling again. Nothing here is deleted.
             </span>
             <ul className="flex flex-col gap-1">
               {status.quarantine.map((q) => (

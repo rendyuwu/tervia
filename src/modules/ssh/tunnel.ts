@@ -511,6 +511,7 @@ function dropSession(connectionId: string): void {
 }
 
 export type SshShellOptions = DialOptions & {
+  leafId: number;
   cols: number;
   rows: number;
   onData: (bytes: Uint8Array) => void;
@@ -518,14 +519,7 @@ export type SshShellOptions = DialOptions & {
   onExit: (code: number, reason: SshExitReason) => void;
 };
 
-export type SshShellClaim = {
-  sessionId: number;
-  fingerprint: string;
-  write: (data: string) => Promise<void>;
-  resize: (cols: number, rows: number) => Promise<void>;
-  /** Close this shell and give back the session reference it took. Idempotent; the session closes when it was the last reference. */
-  close: () => Promise<void>;
-};
+export type SshShellClaim = SshShell & { sessionId: number; fingerprint: string };
 
 // ponytail: every tab is one more channel on its host's single session, so OpenSSH's MaxSessions
 // (default 10, SFTP and git exec channels included) caps concurrent tabs per host - the next one
@@ -548,7 +542,7 @@ export function openShellForConnection(
     async (live) => {
       let shell: SshShell;
       try {
-        shell = await openSshShell(live.id, opts.cols, opts.rows, {
+        shell = await openSshShell(live.id, opts.leafId, opts.cols, opts.rows, {
           onData: opts.onData,
           onExit: (code, reason) => {
             release();
@@ -562,8 +556,7 @@ export function openShellForConnection(
       return {
         sessionId: live.id,
         fingerprint: live.fingerprint,
-        write: shell.write,
-        resize: shell.resize,
+        ...shell,
         close: () => {
           release();
           return shell.close();

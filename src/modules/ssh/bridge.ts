@@ -518,7 +518,9 @@ export type SshShellHandlers = {
   onExit: (code: number, reason: SshExitReason) => void;
 };
 
-export type SshShell = {
+type OpenedShell = { shellId: number; binding: string | null };
+
+export type SshShell = OpenedShell & {
   write: (data: string) => Promise<void>;
   resize: (cols: number, rows: number) => Promise<void>;
   close: () => Promise<void>;
@@ -529,6 +531,7 @@ export type SshShell = {
  *  cost N shell channels, not N russh connections. */
 export async function openSshShell(
   sessionId: number,
+  leafId: number,
   cols: number,
   rows: number,
   handlers: SshShellHandlers,
@@ -558,13 +561,16 @@ export async function openSshShell(
         break;
     }
   };
-  const shellId = await invoke<number>("ssh_shell_open", {
+  const { shellId, binding } = await invoke<OpenedShell>("ssh_shell_open", {
     id: sessionId,
+    leafId,
     cols,
     rows,
     onEvent: channel,
   });
   return {
+    shellId,
+    binding,
     write: (data) => invoke("ssh_shell_write", { id: sessionId, shellId, data }),
     resize: (cols, rows) => invoke("ssh_shell_resize", { id: sessionId, shellId, cols, rows }),
     close: () => invoke("ssh_shell_close", { id: sessionId, shellId }),

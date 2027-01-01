@@ -14,7 +14,7 @@ data files, flows): [ARCHITECTURE.md](ARCHITECTURE.md). Accepted limitations:
 | Stack           | Tauri 2 + Rust (`portable-pty`, `russh`) with React 19 + TS + xterm.js (WebGL)                                    |
 | Bundle id       | `dev.rendy.tervia` (dev profile: `dev.rendy.tervia.dev`)                                                          |
 | Crates/binaries | `tervia` (lib `tervia_lib`, GUI binary `TerviaApp`); `tervia-cli` (Windows console launcher, binary `tervia.exe`) |
-| Secret services | `tervia-hosts`, `tervia-vault`, `tervia-sync`                                                                     |
+| Secret services | `tervia-hosts`, `tervia-vault`, `tervia-sync`, `tervia-assistant` (Rust only)                                     |
 | Package manager | pnpm                                                                                                              |
 
 ## Conventions
@@ -73,6 +73,25 @@ data files, flows): [ARCHITECTURE.md](ARCHITECTURE.md). Accepted limitations:
   first) capped at `MAX_JUMP_HOPS = 16`. Remote git arguments are
   `shell_quote`d (`ssh/mod.rs`) because a remote OSC 7 cwd is
   attacker-controlled if the host is compromised.
+
+### SSH assistant (`src-tauri/src/modules/assistant/`, `src/modules/assistant/`)
+
+- Limit the opt-in assistant to the original main-window SSH claim. Keep
+  renderer proposals separate from native decisions. No JS keys or approvals,
+  no new terminal input and no automatic escalation, resume or provider retry.
+- Keep `tervia-assistant` private to Rust. No generic secrets operations.
+  Transfer provider and key together in sealed backups and only with Sync
+  and `carrySecrets` enabled for sync. Only Forget creates a deletion stamp.
+  Never transfer policy, chats or grants. Revoke before replacement, keep
+  committed jobs stoppable and never start a chat or request on restore.
+- Keep catalog GETs behind native List models or More. Do not probe
+  model capabilities with inference or substitute effort on rejection.
+- Recheck under the gate before admitting HTTP or enqueueing exec. Never hold
+  the gate across an await. A 10-second job notification is progress, not a
+  timeout. Only Stop signals a committed job. Never act on an output PID.
+- Preserve keyboard traversal, IME and focus in the composer. Treat provider
+  and terminal output as data. Test both dialects, stale and reordered input,
+  native denial, attachment review, teardown and reattachment.
 
 ### Shell integration (`src-tauri/src/modules/pty/scripts/`)
 

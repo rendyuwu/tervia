@@ -1,4 +1,5 @@
-import { leaves, disposeSession } from "@/modules/terminal";
+import { assistant } from "@/modules/assistant/assistantRuntime";
+import { leaves, disposeSession, leafIds } from "@/modules/terminal";
 import { type Tab } from "@/modules/tabs";
 import { savedActiveTabIndex, serializeTabs, useWorkspacesStore } from "@/modules/workspaces";
 // Deep import: `restoreWorkspaceEntry` lives beside the serializer so the
@@ -92,7 +93,7 @@ export function useWorkspaceSwitching({
     switchToWorkspace(ws.id);
   }, [wsList.length, wsCreate, switchToWorkspace]);
 
-  const closeWorkspace = useCallback(
+  const disposeWorkspace = useCallback(
     (workspaceId: string) => {
       const wasActive = workspaceId === wsActiveId;
       // Closing the active workspace: skip the next auto-snapshot so the
@@ -134,6 +135,18 @@ export function useWorkspaceSwitching({
       replaceAllTabs(restored.tabs, restored.activeId);
     },
     [wsActiveId, wsRemove, allocId, replaceAllTabs],
+  );
+
+  const closeWorkspace = useCallback(
+    (workspaceId: string) => {
+      const closing =
+        workspaceId === wsActiveId
+          ? tabs
+          : (liveTabsByWorkspace.current.get(workspaceId)?.tabs ?? []);
+      const ids = closing.flatMap((t) => (t.kind === "pane" ? leafIds(t.paneTree) : []));
+      assistant.guard(ids, () => disposeWorkspace(workspaceId));
+    },
+    [wsActiveId, tabs, disposeWorkspace, liveTabsByWorkspace],
   );
 
   return { switchToWorkspace, createNewWorkspace, closeWorkspace };

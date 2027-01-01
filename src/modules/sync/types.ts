@@ -111,7 +111,7 @@ export type SyncConfig = {
    *  settings section renders no switch for one. */
   cas: boolean;
   /**
-   * Whether private key bodies travel at all.
+   * Whether private key bodies and the complete SSH assistant provider travel.
    *
    * ONE TOGGLE, BOTH DIRECTIONS. Off means this device neither publishes a body
    * nor accepts one. A send-only reading would break the published opt-in and,
@@ -224,6 +224,8 @@ export type Reconciled = { kind: string; id: string } & (
 
 /** Mirrors Rust `PullReport`. */
 export type PullReport = {
+  /** Included in pending. Rust owns the value and never returns its envelope. */
+  assistantOwed: boolean;
   records: Reconciled[];
   /** `kind:id` to etag. Keyed so this side can compute it without an object
    *  name, which is an HMAC under a key this side never holds. */
@@ -281,8 +283,16 @@ export type SyncConfigureArgs = {
  * three methods every fake has to write and no check could fail on.
  */
 export type SyncCommands = {
-  pull(envelopes: Envelope[], etags: Record<string, string>): Promise<PullReport>;
-  push(envelopes: Envelope[], etags: Record<string, string>): Promise<PushReport>;
+  pull(
+    envelopes: Envelope[],
+    etags: Record<string, string>,
+    includeAssistant: boolean,
+  ): Promise<PullReport>;
+  push(
+    envelopes: Envelope[],
+    etags: Record<string, string>,
+    includeAssistant: boolean,
+  ): Promise<PushReport>;
 };
 
 /** Where one record sits in the etag map. Mirrors `slot` in

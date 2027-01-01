@@ -262,7 +262,7 @@ ironrdp-cliprdr-format = "=0.2.0"
 # conversion one call instead of a hand-rolled encoder and decoder.
 # `ironrdp-cliprdr-native` is not usable for this: every dependency it has is
 # `cfg(windows)`.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 # TCP keepalive with a usable idle time on the RDP socket. Already in the tree
 # via tokio/hyper at exactly this version, so this is a promotion, not a new
 # crate. Needed because tokio only exposes `TcpSocket::set_keepalive(bool)`,
@@ -297,7 +297,18 @@ rustls = { version = "0.23", default-features = false, features = [
 	"tls12",
 ] }
 
+# Native assistant review keeps credential entry and authorization outside the webview.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "=0.18.2", default-features = false, features = ["v3_24"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSGeometry", "NSObject", "NSString", "NSNotification"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+	"std", "NSApplication", "NSButton", "NSCell", "NSControl", "NSGraphics",
+	"NSPanel", "NSResponder", "NSScrollView", "NSSecureTextField", "NSText",
+	"NSTextField", "NSTextView", "NSView", "NSWindow",
+] }
 keyring = { version = "3.6", default-features = false, features = [
 	"apple-native",
 ] }
@@ -324,6 +335,8 @@ windows-sys = { version = "0.59", features = [
 	"Win32_Graphics_Dwm",
 	"Win32_Graphics_Gdi",
 	"Win32_UI_WindowsAndMessaging",
+	"Win32_UI_Controls",
+	"Win32_System_LibraryLoader",
 ] }
 # WebView2 settings interop: `disable_browser_accelerator_keys` reaches for
 # `ICoreWebView2Settings3` so the app shell owns Ctrl+W / Ctrl+N / Ctrl+R rather

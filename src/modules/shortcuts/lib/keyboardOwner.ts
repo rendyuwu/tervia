@@ -141,6 +141,8 @@ export function yieldsToRawKeyboard(
   e: KeyboardEvent,
   tabAreaCovered: boolean,
 ): boolean {
+  // Composer editing and IME chords must never dispatch to the active pane.
+  if (target && target.closest("[data-assistant]") !== null) return true;
   if (
     id === "terminal.paste" &&
     !e.shiftKey &&

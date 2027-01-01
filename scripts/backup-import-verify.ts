@@ -138,6 +138,13 @@ const descMatch = descriptionBlock.match(/isExport\s*\?\s*"([^"]*)"\s*:\s*"([^"]
 check("the DialogDescription ternary was found", descMatch !== null);
 const exportDesc = descMatch?.[1] ?? "";
 const importDesc = descMatch?.[2] ?? "";
+for (const text of [exportDesc, importDesc]) {
+  check(
+    "discloses the SSH assistant provider and API key",
+    text.includes("SSH assistant provider") && text.includes("API key"),
+  );
+}
+check("warns about replacement before import", importDesc.includes("replace local setup"));
 for (const noun of ["host", "host group", "vault identity", "vault key", "forward rule"]) {
   check(`export description names "${noun}"`, exportDesc.includes(noun));
 }

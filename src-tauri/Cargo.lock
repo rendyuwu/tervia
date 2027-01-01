@@ -3048,6 +3048,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -7225,6 +7227,7 @@ dependencies = [
  "globset",
  "grep-regex",
  "grep-searcher",
+ "gtk",
  "ignore",
  "image",
  "interprocess",
@@ -7244,6 +7247,9 @@ dependencies = [
  "libmimalloc-sys",
  "log",
  "mimalloc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "portable-pty",
  "regex",
  "reqwest 0.12.28",

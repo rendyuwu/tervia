@@ -125,7 +125,8 @@ export type CaretArbiter = {
 /** Selector for the overlay kinds that trap the caret while they are open.
  *  ARIA roles rather than Radix internals, so a version bump cannot quietly
  *  turn this into a selector that matches nothing. */
-const OVERLAY_ROLES = '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]';
+const OVERLAY_ROLES =
+  '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"],[data-assistant]';
 
 /** Whoever holds the caret right now, or null outside a browser. */
 function domCaret(): CaretNode | null {

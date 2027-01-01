@@ -34,6 +34,7 @@ import { usePreferencesStore } from "@/modules/settings/preferences";
 import { useSshRightPanelStore } from "@/modules/ssh/sshRightPanelStore";
 import { useGlobalShortcuts, type ShortcutHandlers } from "@/modules/shortcuts";
 import { StatusBar } from "@/modules/statusbar";
+import { AssistantStatus } from "@/modules/assistant/AssistantPanel";
 import {
   activeLeafKind,
   isEditorLikeTab,
@@ -837,6 +838,7 @@ export default function App() {
             </ResizablePanelGroup>
           </main>
 
+          <AssistantStatus leafId={activeLeafIsSsh && !railView ? activeLeafIdInTab : null} />
           <StatusBar
             cwd={activeCwd}
             filePath={activeFilePath}

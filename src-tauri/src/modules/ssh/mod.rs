@@ -14,6 +14,7 @@
 //! error (see `session::HostKeyVerifier`). To re-trust a legitimately rotated
 //! key the user clears the saved fingerprint on the connection.
 
+pub(crate) mod jobs;
 mod session;
 pub mod sftp;
 
@@ -34,12 +35,12 @@ use zeroize::Zeroizing;
 
 use crate::modules::secrets::{SecretSource, SecretsState};
 pub use session::{SshConnectError, SshEvent};
-use session::{SshSession, SshShell};
+pub(crate) use session::{SshSession, SshShell};
 
 /// Shared tokio runtime for every SSH session. russh is async-first; driving
 /// it from per-session executors would duplicate thread pools. A single
 /// multi-thread runtime keeps overhead flat.
-fn ssh_runtime() -> &'static Runtime {
+pub(crate) fn ssh_runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -1133,7 +1134,11 @@ pub async fn ssh_open(
     if let Some(rx) = ended {
         rt.spawn(async move {
             let _ = rx.await;
-            if sessions_handle.write().await.remove(&id).is_some() {
+            let mut live = sessions_handle.write().await;
+            if let Some(s) = live.get(&id) {
+                s.revoke_shells();
+                live.remove(&id);
+                drop(live);
                 let _ = on_end.send(SshEvent::Disconnected);
                 log::info!("ssh session id={id} evicted after its connection ended");
             }
@@ -1422,11 +1427,16 @@ pub async fn ssh_resource_stream_stop(
 #[tauri::command]
 pub async fn ssh_shell_open(
     state: tauri::State<'_, SshState>,
+    webview: tauri::Webview,
     id: u32,
+    leaf_id: u64,
     cols: u16,
     rows: u16,
     on_event: Channel<SshEvent>,
-) -> Result<u32, String> {
+) -> Result<session::OpenedShell, String> {
+    let scope = super::assistant::document(&webview)
+        .filter(|_| (1..=9_007_199_254_740_991).contains(&leaf_id))
+        .map(|doc| (doc, leaf_id));
     let session = state
         .sessions
         .read()
@@ -1439,12 +1449,12 @@ pub async fn ssh_shell_open(
         })?;
     // On the SSH runtime, not tauri's: the pump and the russh channel it
     // drains must be driven by the same reactor.
-    let shell_id = ssh_runtime()
-        .spawn(async move { session.open_shell(cols, rows, on_event).await })
+    let opened = ssh_runtime()
+        .spawn(async move { session.open_shell(cols, rows, on_event, scope).await })
         .await
         .map_err(|e| format!("ssh shell task join failed: {e}"))??;
-    log::info!("ssh shell opened id={id} shell={shell_id}");
-    Ok(shell_id)
+    log::info!("ssh shell opened id={id} shell={}", opened.shell_id);
+    Ok(opened)
 }
 
 #[tauri::command]
@@ -1493,7 +1503,13 @@ pub async fn ssh_shell_close(
 
 #[tauri::command]
 pub async fn ssh_close(state: tauri::State<'_, SshState>, id: u32) -> Result<(), String> {
-    let session = state.sessions.write().await.remove(&id);
+    let session = {
+        let mut live = state.sessions.write().await;
+        if let Some(s) = live.get(&id) {
+            s.revoke_shells();
+        }
+        live.remove(&id)
+    };
     if let Some(s) = session {
         s.close().await;
         log::info!("ssh closed id={id}");

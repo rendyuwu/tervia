@@ -223,7 +223,7 @@ async function handleInvoke(cmd: string, args: Record<string, unknown>): Promise
       return { id, fingerprint: `SHA256:served-${id}` };
     }
     case "ssh_shell_open":
-      return nextShellId++;
+      return { shellId: nextShellId++, binding: `binding-${args.leafId}` };
     case "ssh_shell_write":
     case "ssh_shell_resize":
     case "ssh_shell_close":
@@ -1426,6 +1426,7 @@ let exits: { code: number; reason: SshExitReason }[] = [];
 function shellOpts(over: Partial<SshShellOptions> = {}): SshShellOptions {
   return {
     promptForHostKey: true,
+    leafId: 10,
     cols: 80,
     rows: 24,
     onData: () => {},
@@ -1439,7 +1440,9 @@ function shellOpts(over: Partial<SshShellOptions> = {}): SshShellOptions {
   reset([row({ id: "c-bastion" })]);
   exits = [];
   const a = await openShellForConnection("c-bastion", shellOpts());
-  const b = await openShellForConnection("c-bastion", shellOpts());
+  const b = await openShellForConnection("c-bastion", shellOpts({ leafId: 11 }));
+  check("bindings stay with their own shell", [a.binding, b.binding], ["binding-10", "binding-11"]);
+  check("distinct shell ids", a.shellId !== b.shellId, true);
   check("one dial for two tabs", countOf("ssh_open"), 1);
   check("two shell channels", countOf("ssh_shell_open"), 2);
   check("both claims share a session", a.sessionId, b.sessionId);
@@ -1730,7 +1733,7 @@ console.log("\n[source-text] the two sides of the forward and shell wire name th
       .slice(open + 1, rustSource.indexOf(")", open))
       .split(",")
       .map((p) => p.split(":")[0].trim())
-      .filter((p) => /^[a-z_][a-z0-9_]*$/.test(p) && p !== "state");
+      .filter((p) => /^[a-z_][a-z0-9_]*$/.test(p) && p !== "state" && p !== "webview");
   };
 
   /** The keys of the object literal one `invoke` call sends. */

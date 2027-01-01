@@ -3,7 +3,8 @@
 //!
 //! An exported backup carries every credential that lives in the OS keychain -
 //! SSH passwords, private keys and key passphrases; RDP passwords; vault
-//! identity passwords; and vault key bodies and their passphrases - so it can
+//! identity passwords; vault key bodies and passphrases; and the SSH assistant
+//! provider with its API key - so it can
 //! never be written as plaintext: the file ends up on a USB stick, in
 //! Downloads, or in a synced folder. This module plus
 //! `src-tauri/src/modules/aesgcm.rs` is the whole crypto surface; everything
@@ -22,11 +23,8 @@
 //! older format handed decrypted credentials back to JS - and there no longer
 //! is one.
 //!
-//! Not solved here: the decrypted plaintext is ordinary `String`/`serde_json`
-//! data and is dropped unscrubbed. The keychain values this module reads are
-//! `Zeroizing<String>`, but the `serde_json::Value` tree and the `String`
-//! payload built around them are plain heap data, so a credential folded into
-//! one outlives its use until the allocator reuses the page.
+//! The plaintext buffers and private provider use `Zeroizing`, but intermediate
+//! `serde_json::Value` trees can still leave copies in allocator memory.
 //!
 //! This lives in the host process rather than the webview because
 //! `crypto.subtle` is gated to secure contexts and the app origin is plain
@@ -41,6 +39,7 @@
 //! file, or a flipped byte all fail closed as "wrong passphrase or corrupt
 //! file" rather than yielding garbage that the importer would try to parse.
 
+use crate::modules::assistant::{self, PortableProvider, Snapshot};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ring::{
     aead::NONCE_LEN,
@@ -52,7 +51,8 @@ use serde_json::{Map, Value};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, Webview};
+use zeroize::Zeroizing;
 
 use crate::modules::aesgcm::{open_with_key, seal_with_key};
 use crate::modules::secrets::{read_secret, write_secrets, SecretsState};
@@ -96,6 +96,7 @@ fn derive_key(passphrase: &str, salt: &[u8], iterations: u32) -> Result<[u8; 32]
 /// only caller, so there is no reason to expose a general-purpose encrypt-this
 /// entry point to the webview.
 fn seal_blob(plaintext: String, passphrase: &str) -> Result<SealedBlob, String> {
+    let plaintext = Zeroizing::new(plaintext);
     if passphrase.is_empty() {
         return Err("backup: a passphrase is required".into());
     }
@@ -168,6 +169,13 @@ pub struct SecretRef {
     account: String,
 }
 
+const PROVIDER_ERROR: &str = "backup: SSH assistant provider is unavailable";
+impl SecretRef {
+    fn reserved(&self) -> bool {
+        self.group == "keySecrets" && self.id.is_empty()
+    }
+}
+
 /// Insert `values` into `payload` at each ref's `group`/`id`/`field` path.
 ///
 /// Refuses to write into a group the payload already carries. That guard is not
@@ -176,13 +184,20 @@ pub struct SecretRef {
 /// one of those names. This is the guard against exactly that: without it, a
 /// `group` that collided with `hosts` would replace the whole host inventory
 /// with a credential map, and the export would still report success.
-fn merge_secrets(
+fn merge_payload(
     payload: &str,
-    values: &[(SecretRef, zeroize::Zeroizing<String>)],
+    values: &[(SecretRef, Zeroizing<String>)],
+    assistant: Option<&PortableProvider>,
 ) -> Result<String, String> {
     let mut root: Map<String, Value> = serde_json::from_str(payload)
         .map_err(|_| "backup: the payload is not a JSON object".to_string())?;
+    if root.contains_key("keySecrets") {
+        return Err("backup: reserved keySecrets group".into());
+    }
     for (r, _) in values {
+        if r.reserved() {
+            return Err("backup: reserved credential".into());
+        }
         if root.contains_key(&r.group) {
             return Err(format!(
                 "backup: the payload already carries a \"{}\" key",
@@ -204,50 +219,81 @@ fn merge_secrets(
             entry.insert(r.field.clone(), Value::String(value.to_string()));
         }
     }
-    serde_json::to_string(&Value::Object(root)).map_err(|e| e.to_string())
+    if let Some(value) = assistant {
+        let keys = root
+            .entry("keySecrets")
+            .or_insert_with(|| Value::Object(Map::new()));
+        keys[""] = serde_json::json!({"assistant":value});
+    }
+    let plain = serde_json::to_string(&root).map_err(|_| "backup: invalid payload".to_string());
+    if let Some(Value::String(key)) = root
+        .get_mut("keySecrets")
+        .and_then(|v| v.pointer_mut("//assistant/key"))
+    {
+        zeroize::Zeroize::zeroize(key);
+    }
+    plain
+}
+
+#[derive(Serialize)]
+pub struct Export {
+    blob: SealedBlob,
+    assistant: Option<&'static str>,
 }
 
 /// Seal a payload, reading every credential out of the keychain here rather
 /// than taking it from the caller.
 ///
 /// `payload` is the caller's inventory as JSON - today the five collections
-/// (hosts, groups, identities, keys, forward rules). That parenthesis describes
-/// the one caller there is, not this parameter's contract: nothing here reads a
-/// collection name, for the same reason [`SecretRef`] takes its `group` from the
-/// caller verbatim, so a sixth collection or a different inventory sealed
-/// through this command needs no change on this side. `refs` say which keychain
+/// (hosts, groups, identities, keys, forward rules). Rust reserves the empty
+/// key ID for the assistant. `refs` say which ordinary keychain
 /// entries to fold into it. A reference that resolves to nothing is skipped, not
 /// an error - a connection whose password was never saved is ordinary.
 #[tauri::command]
 pub async fn backup_seal_payload(
     app: AppHandle,
-    state: tauri::State<'_, SecretsState>,
+    webview: Webview,
     payload: String,
     refs: Vec<SecretRef>,
     passphrase: String,
-) -> Result<SealedBlob, String> {
+) -> Result<Export, String> {
     if passphrase.is_empty() {
         return Err("backup: a passphrase is required".into());
     }
-    let mut values: Vec<(SecretRef, zeroize::Zeroizing<String>)> = Vec::new();
-    for r in refs {
-        // A keychain read that FAILS is propagated rather than skipped: an
-        // export that silently omits a credential is worse than one that
-        // refuses, because the file looks complete until the day it is needed.
-        if let Some(v) = read_secret(&app, &state, &r.service, &r.account)? {
-            if !v.is_empty() {
-                values.push((r, v));
+    let snapshot = Snapshot::read(&webview).await.map_err(|_| PROVIDER_ERROR)?;
+    let provider = snapshot.provider();
+    let passphrase = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<SecretsState>();
+        let mut values = Vec::new();
+        for r in refs {
+            if r.reserved() {
+                return Err("backup: reserved credential".into());
+            }
+            // A keychain read that FAILS is propagated rather than skipped: an
+            // export that silently omits a credential is worse than one that
+            // refuses, because the file looks complete until the day it is needed.
+            if let Some(v) = read_secret(&app, &state, &r.service, &r.account)? {
+                if !v.is_empty() {
+                    values.push((r, v));
+                }
             }
         }
-    }
-    let plaintext = merge_secrets(&payload, &values)?;
-    seal_blob(plaintext, &passphrase)
+        let plaintext = merge_payload(&payload, &values, provider.as_ref())?;
+        Ok(Export {
+            blob: seal_blob(plaintext, &passphrase)?,
+            assistant: provider.as_ref().map(PortableProvider::dialect),
+        })
+    })
+    .await
+    .map_err(|_| "backup: export failed")?
 }
 
 /// Credentials decrypted out of a backup, waiting for the importer to say
 /// which connection ids survived validation.
 struct Held {
     groups: Map<String, Value>,
+    assistant: Option<Result<(PortableProvider, Snapshot), ()>>,
 }
 
 /// Parked payloads, oldest first.
@@ -260,13 +306,13 @@ static HELD: LazyLock<Mutex<Vec<(u32, Held)>>> = LazyLock::new(|| Mutex::new(Vec
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 const MAX_HELD: usize = 4;
 
-fn hold(groups: Map<String, Value>) -> Result<u32, String> {
+fn hold(held: Held) -> Result<u32, String> {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     let mut store = HELD.lock().map_err(|_| POISONED.to_string())?;
     while store.len() >= MAX_HELD {
         store.remove(0);
     }
-    store.push((handle, Held { groups }));
+    store.push((handle, held));
     Ok(handle)
 }
 
@@ -280,6 +326,9 @@ const POISONED: &str = "backup: the import store is poisoned";
 
 /// The value one ref points at, or `None` when nothing usable is parked there.
 fn pick(groups: &Map<String, Value>, r: &SecretRef) -> Option<String> {
+    if r.reserved() {
+        return None;
+    }
     groups
         .get(&r.group)?
         .get(&r.id)?
@@ -291,9 +340,25 @@ fn pick(groups: &Map<String, Value>, r: &SecretRef) -> Option<String> {
 
 /// Split the named groups out of a decrypted payload. Returns the remainder as
 /// JSON plus the groups that were removed.
-fn split_groups(plain: &str, groups: &[String]) -> Result<(String, Map<String, Value>), String> {
+struct Split {
+    payload: String,
+    groups: Map<String, Value>,
+    assistant: Option<Result<PortableProvider, ()>>,
+}
+fn split_payload(plain: &str, groups: &[String]) -> Result<Split, String> {
     let mut root: Map<String, Value> = serde_json::from_str(plain)
         .map_err(|_| "backup: the decrypted payload is not a JSON object".to_string())?;
+    // Old readers already withhold keySecrets. The empty ID is never a vault key.
+    let assistant = root
+        .get_mut("keySecrets")
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.remove(""))
+        .map(|mut slot| {
+            let slot = slot.as_object_mut().filter(|m| m.len() == 1).ok_or(())?;
+            let value: PortableProvider =
+                serde_json::from_value(slot.remove("assistant").ok_or(())?).map_err(|_| ())?;
+            value.valid().then_some(value).ok_or(())
+        });
     let mut taken = Map::new();
     for g in groups {
         if let Some(v) = root.remove(g) {
@@ -301,7 +366,11 @@ fn split_groups(plain: &str, groups: &[String]) -> Result<(String, Map<String, V
         }
     }
     let rest = serde_json::to_string(&Value::Object(root)).map_err(|e| e.to_string())?;
-    Ok((rest, taken))
+    Ok(Split {
+        payload: rest,
+        groups: taken,
+        assistant,
+    })
 }
 
 #[derive(Serialize)]
@@ -309,6 +378,7 @@ fn split_groups(plain: &str, groups: &[String]) -> Result<(String, Map<String, V
 pub struct OpenedPayload {
     /// Pass to [`backup_apply_secrets`], then to [`backup_release`].
     handle: u32,
+    has_assistant: bool,
     /// The payload with every requested group removed: the caller's inventory
     /// metadata with no credential left in it, safe to hand to the webview's
     /// validator. Today that inventory is the five collections; what this side
@@ -324,16 +394,35 @@ pub struct OpenedPayload {
 /// withhold.
 #[tauri::command]
 pub async fn backup_open_payload(
+    webview: Webview,
     blob: SealedBlob,
     passphrase: String,
     groups: Vec<String>,
 ) -> Result<OpenedPayload, String> {
-    let plain = open_blob(blob, &passphrase)?;
-    let (payload, taken) = split_groups(&plain, &groups)?;
+    let snapshot = Snapshot::read(&webview).await;
+    let passphrase = Zeroizing::new(passphrase);
+    let Split {
+        payload,
+        groups,
+        assistant,
+    } = tauri::async_runtime::spawn_blocking(move || {
+        let plain = Zeroizing::new(open_blob(blob, &passphrase)?);
+        split_payload(&plain, &groups)
+    })
+    .await
+    .map_err(|_| "backup: open failed")??;
+    let assistant = assistant.map(|value| Ok((value?, snapshot.map_err(|_| ())?)));
     Ok(OpenedPayload {
-        handle: hold(taken)?,
+        has_assistant: assistant.is_some(),
+        handle: hold(Held { groups, assistant })?,
         payload,
     })
+}
+
+#[derive(Serialize)]
+pub struct Applied {
+    written: Vec<bool>,
+    assistant: Option<&'static str>,
 }
 
 /// Write the parked credentials the importer asked for into the keychain.
@@ -342,40 +431,66 @@ pub async fn backup_open_payload(
 /// stored - which is what lets the importer report "imported without stored
 /// credentials" without ever seeing the credentials.
 ///
-/// The write is ONE store commit, so a failure writes nothing rather than a
-/// prefix: importing N connections used to cost roughly 3N whole-store
-/// rewrites on Linux and Windows.
+/// Write the ordinary batch first. A refused provider cannot undo those flags.
 #[tauri::command]
 pub async fn backup_apply_secrets(
     app: AppHandle,
-    state: tauri::State<'_, SecretsState>,
+    webview: Webview,
     handle: u32,
     refs: Vec<SecretRef>,
-) -> Result<Vec<bool>, String> {
-    // Copy out under the lock and write outside it: a keychain write is a file
+) -> Result<Applied, String> {
+    if refs.iter().any(SecretRef::reserved) {
+        return Err("backup: reserved credential".into());
+    }
+    // Take once under the lock and write outside it: a keychain write is a file
     // write plus, on Windows, a DPAPI call, and holding a process-global mutex
     // across that would serialize every concurrent import behind the slowest.
-    let values: Vec<Option<String>> = {
-        let store = HELD.lock().map_err(|_| POISONED.to_string())?;
-        let held = store
+    let held = take(handle)?;
+    let written = tauri::async_runtime::spawn_blocking(move || {
+        let values: Vec<_> = refs.iter().map(|r| pick(&held.groups, r)).collect();
+        let entries: Vec<(&str, &str, &str)> = refs
             .iter()
-            .find(|(h, _)| *h == handle)
-            .map(|(_, v)| v)
-            .ok_or_else(|| "backup: that import is no longer open".to_string())?;
-        refs.iter().map(|r| pick(&held.groups, r)).collect()
+            .zip(&values)
+            .filter_map(|(r, v)| {
+                v.as_deref()
+                    .map(|v| (r.service.as_str(), r.account.as_str(), v))
+            })
+            .collect();
+        if !entries.is_empty() {
+            write_secrets(&app, &app.state::<SecretsState>(), &entries)?;
+        }
+        Ok::<Vec<bool>, String>(values.iter().map(Option::is_some).collect())
+    })
+    .await
+    .map_err(|_| "backup: credential import failed")??;
+    let assistant = match held.assistant {
+        None => None,
+        Some(Err(())) => Some("refused"),
+        Some(Ok((provider, snapshot))) => {
+            let label = provider.dialect();
+            Some(
+                if snapshot
+                    .replace(&webview, Some(provider), Some(assistant::now_ms()), || true)
+                    .await
+                    .is_ok()
+                {
+                    label
+                } else {
+                    "refused"
+                },
+            )
+        }
     };
+    Ok(Applied { written, assistant })
+}
 
-    let entries: Vec<(&str, &str, &str)> = refs
+fn take(handle: u32) -> Result<Held, String> {
+    let mut store = HELD.lock().map_err(|_| POISONED.to_string())?;
+    let index = store
         .iter()
-        .zip(&values)
-        .filter_map(|(r, v)| {
-            v.as_deref()
-                .map(|v| (r.service.as_str(), r.account.as_str(), v))
-        })
-        .collect();
-    write_secrets(&app, &state, &entries)?;
-    let written = values.iter().map(Option::is_some).collect();
-    Ok(written)
+        .position(|(h, _)| *h == handle)
+        .ok_or("backup: that import is no longer open")?;
+    Ok(store.remove(index).1)
 }
 
 /// Drop a parked payload. Releasing an unknown or already-released handle is
@@ -389,6 +504,19 @@ pub async fn backup_release(handle: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn merge_secrets(
+        payload: &str,
+        values: &[(SecretRef, Zeroizing<String>)],
+    ) -> Result<String, String> {
+        merge_payload(payload, values, None)
+    }
+    fn split_groups(
+        plain: &str,
+        groups: &[String],
+    ) -> Result<(String, Map<String, Value>), String> {
+        let split = split_payload(plain, groups)?;
+        Ok((split.payload, split.groups))
+    }
 
     fn seal(pt: &str, pw: &str) -> SealedBlob {
         seal_blob(pt.into(), pw).expect("seal")
@@ -604,6 +732,76 @@ mod tests {
     }
 
     #[test]
+    fn reserved_provider_never_reaches_metadata_or_a_ref() {
+        let raw = r#"{"keySecrets":{"":{"assistant":{"provider":{"protocol":"openai","baseUrl":"https://example.invalid","model":"fixture","auth":"key"},"key":"dummy-api-key"}},"k":{"privateKey":"disk"}}}"#;
+        let (meta, _) = split_groups(raw, &[]).unwrap();
+        assert!(!meta.contains("dummy-api-key"));
+        assert!(merge_secrets(raw, &[]).is_err());
+        let forged = secret_ref("keySecrets", "", "assistant");
+        assert!(merge_secrets("{}", &[(forged.clone(), zz("x"))]).is_err());
+        let (_, groups) = split_groups(raw, &["keySecrets".into()]).unwrap();
+        assert!(pick(&groups, &forged).is_none());
+        assert_eq!(
+            pick(&groups, &secret_ref("keySecrets", "k", "privateKey")).as_deref(),
+            Some("disk")
+        );
+    }
+
+    #[test]
+    fn assistant_v3_is_complete_private_and_strict() {
+        let raw = serde_json::json!({"provider":{"protocol":"anthropic","baseUrl":"https://example.invalid","model":"fixture","auth":"key","effort":"low"},"key":"dummy-api-key"});
+        let provider: PortableProvider = serde_json::from_value(raw.clone()).unwrap();
+        let refs = [
+            (
+                secret_ref("hostSecrets", "ssh", "password"),
+                zz("fixture-ssh"),
+            ),
+            (
+                secret_ref("hostSecrets", "rdp", "password"),
+                zz("fixture-rdp"),
+            ),
+            (
+                secret_ref("keySecrets", "k", "privateKey"),
+                zz("fixture-key"),
+            ),
+        ];
+        for entries in [&refs[..0], &refs[..]] {
+            let plain = merge_payload("{}", entries, Some(&provider)).unwrap();
+            let blob = seal(&plain, "test");
+            assert!(!serde_json::to_string(&blob)
+                .unwrap()
+                .contains("dummy-api-key"));
+            let plain = open(blob, "test").unwrap();
+            let result =
+                split_payload(&plain, &["hostSecrets".into(), "keySecrets".into()]).unwrap();
+            assert_eq!(result.payload, "{}");
+            assert!(result.assistant.unwrap().unwrap() == provider);
+            assert!(result.groups["keySecrets"].get("").is_none());
+            for (r, v) in entries {
+                assert!(pick(&result.groups, r).as_deref() == Some(v.as_str()));
+            }
+        }
+        for (path, val) in [
+            ("/provider/baseUrl", "http://example.invalid"),
+            ("/provider/auth", "localNone"),
+            ("/provider/effort", "minimal"),
+            ("/key", ""),
+            ("/key", "x\ny"),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(path).unwrap() = val.into();
+            let payload = serde_json::json!({"keySecrets":{"":{"assistant":bad}}});
+            let split = split_payload(&payload.to_string(), &[]).unwrap();
+            assert!(matches!(split.assistant, Some(Err(()))));
+            assert!(!split.payload.contains("assistant"));
+        }
+        let mut extra = raw;
+        extra["rules"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<PortableProvider>(extra).is_err());
+        assert!(split_payload("{}", &[]).unwrap().assistant.is_none());
+    }
+
+    #[test]
     fn split_rejects_a_non_object_payload() {
         assert!(split_groups("[]", &["secrets".into()]).is_err());
     }
@@ -651,8 +849,14 @@ mod tests {
         let _guard = PARK_GUARD.lock().unwrap();
         let mut groups = Map::new();
         groups.insert("secrets".into(), Value::Object(Map::new()));
-        let handle = hold(groups).unwrap();
+        let handle = hold(Held {
+            groups,
+            assistant: Some(Err(())),
+        })
+        .unwrap();
         assert!(HELD.lock().unwrap().iter().any(|(h, _)| *h == handle));
+        assert!(take(handle).unwrap().assistant.is_some());
+        assert!(take(handle).is_err());
         release(handle).unwrap();
         assert!(!HELD.lock().unwrap().iter().any(|(h, _)| *h == handle));
         release(handle).unwrap();
@@ -664,7 +868,13 @@ mod tests {
         // the process's lifetime.
         let _guard = PARK_GUARD.lock().unwrap();
         let handles: Vec<u32> = (0..MAX_HELD + 2)
-            .map(|_| hold(Map::new()).unwrap())
+            .map(|_| {
+                hold(Held {
+                    groups: Map::new(),
+                    assistant: None,
+                })
+                .unwrap()
+            })
             .collect();
         let store = HELD.lock().unwrap();
         assert!(store.len() <= MAX_HELD);
