@@ -878,6 +878,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
       className="relative h-full w-full overflow-hidden bg-black outline-none"
       onBlur={releaseAll}
       onKeyDown={(e) => {
+        if (status.kind !== "connected") return;
         // Everything the pane is focused for goes to the remote, including Tab
         // (which would otherwise move focus out) and the browser's own
         // accelerators. App-level chords never reach here: `useGlobalShortcuts`
@@ -910,6 +911,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         }
       }}
       onKeyUp={(e) => {
+        if (status.kind !== "connected") return;
         e.preventDefault();
         e.stopPropagation();
         const scancode = scancodeFor(e.code);
@@ -924,6 +926,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         }
       }}
       onPointerDown={(e) => {
+        if (status.kind !== "connected") return;
         hostRef.current?.focus({ preventScroll: true });
         const point = mapPoint(e.clientX, e.clientY);
         if (!point) return;
@@ -936,6 +939,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         queueInput({ kind: "mouseDown", button: e.button });
       }}
       onPointerMove={(e) => {
+        if (status.kind !== "connected") return;
         const session = sessionRef.current;
         if (
           heldButtons.current.size === 0 &&
@@ -947,6 +951,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         if (point) queueInput({ kind: "mouseMove", x: point.x, y: point.y });
       }}
       onPointerUp={(e) => {
+        if (status.kind !== "connected") return;
         // A release from a native review or after blur owns neither a move nor a button here.
         if (heldButtons.current.delete(e.button)) {
           const point = mapPoint(e.clientX, e.clientY);
@@ -958,6 +963,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         }
       }}
       onWheel={(e) => {
+        if (status.kind !== "connected") return;
         // The pane does not scroll; the remote does.
         e.preventDefault();
         const vertical = wheelRotation(e.deltaY);
@@ -985,7 +991,10 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         <StatusOverlay
           status={status}
           hostLabel={hostLabel}
-          onReconnect={() => setAttempt((n) => n + 1)}
+          onReconnect={() => {
+            hostRef.current?.focus({ preventScroll: true });
+            setAttempt((n) => n + 1);
+          }}
         />
       )}
     </div>

@@ -99,6 +99,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { setImmediate as turn } from "node:timers/promises";
 import { closeRdpPane } from "@/modules/rdp/RdpPane";
+import { norm } from "./lib/ast";
 import { stripComments, stripperSelfTest } from "./lib/source";
 import { guardAt, guardAtSelfTest, scopeOf } from "./lib/scope";
 
@@ -369,6 +370,19 @@ console.log("\n[2] every held set the pane keeps is released on blur");
       queue.indexOf("assistant.manualInput(") < queue.indexOf("requestAnimationFrame(") &&
       count(paneSrc, /assistant\.manualInput\(/g) === 1,
   );
+  // Reconnect is inside the pane, and the last framebuffer can still map its coordinates.
+  const pane = norm(paneSrc);
+  for (const event of ["KeyDown", "KeyUp", "PointerDown", "PointerMove", "PointerUp", "Wheel"]) {
+    check(
+      `on${event} leaves the overlay in control before touching focus, capture or input`,
+      pane.includes(`on${event}={(e)=>{if(status.kind!=="connected")return;`),
+    );
+  }
+  check(
+    "Reconnect returns focus to the pane before the button disappears",
+    pane.includes("onReconnect={()=>{hostRef.current?.focus({preventScroll:true});setAttempt("),
+  );
+
   const hover = between(paneSrc, "onPointerMove=", "onPointerUp=");
   const up = between(paneSrc, "onPointerUp=", "onWheel=");
   check(
