@@ -37,7 +37,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import type { FsReadResult } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
-import { Field, ToggleButton } from "@/modules/hosts/editor/FormControls";
+import {
+  EditorErrorLine,
+  Field,
+  InlineEditorError,
+  ToggleButton,
+  useEditorError,
+} from "@/modules/hosts/editor/FormControls";
 import { SECRET_STORE_LOCATIONS } from "@/modules/hosts/editor/secretStoreCopy";
 import {
   classifySshText,
@@ -129,7 +135,7 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
   const [existing, setExisting] = useState<VaultKey | null>(null);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { error, setError, setValidation, clearValidation } = useEditorError();
   // Distinct from `error`: this names ONLY the encrypted-key refusal `save`
   // can produce, so it can render beneath the key field - where the
   // sentence's "Enter it below" actually points - while everything else the
@@ -214,7 +220,15 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
       });
   }, [target, token]);
 
-  const patch = (next: Partial<KeyDraft>) => setDraft((d) => ({ ...d, ...next }));
+  const patch = (next: Partial<KeyDraft>) => {
+    clearValidation();
+    setDraft((d) => ({ ...d, ...next }));
+  };
+
+  const changeAlgorithm = (next: SshKeyAlgorithm) => {
+    clearValidation();
+    setAlgorithm(next);
+  };
 
   /**
    * Ask the backend what this key text is, without dialing anything.
@@ -435,7 +449,7 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
       // reports it like any other save-time refusal.
       const invalid = validateKeyDraft(draft, mode);
       if (invalid) {
-        setError(invalid);
+        setValidation(invalid);
         return;
       }
       // Inspected/classified HERE rather than read off `inspected`/
@@ -720,19 +734,19 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
                     <div className="flex items-center gap-1.5">
                       <ToggleButton
                         active={algorithm === "ed25519"}
-                        onClick={() => setAlgorithm("ed25519")}
+                        onClick={() => changeAlgorithm("ed25519")}
                       >
                         Ed25519
                       </ToggleButton>
                       <ToggleButton
                         active={algorithm === "ecdsa-p256"}
-                        onClick={() => setAlgorithm("ecdsa-p256")}
+                        onClick={() => changeAlgorithm("ecdsa-p256")}
                       >
                         ECDSA P-256
                       </ToggleButton>
                       <ToggleButton
                         active={algorithm === "rsa-4096"}
-                        onClick={() => setAlgorithm("rsa-4096")}
+                        onClick={() => changeAlgorithm("rsa-4096")}
                       >
                         RSA-4096
                       </ToggleButton>
@@ -765,9 +779,7 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
                     `error` line at the bottom - it names this field, and its
                     "Enter it below" points at the passphrase field right
                     under this one. */}
-                  {keyRefusal ? (
-                    <p className="text-destructive text-[10.5px]">{keyRefusal}</p>
-                  ) : null}
+                  {keyRefusal ? <InlineEditorError notice={keyRefusal} /> : null}
                 </Field>
               ) : null}
 
@@ -901,9 +913,7 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
                         for the same reason the Private key Field renders its own
                         copy: without this, `save` stops and `saving` resets with
                         nothing on screen saying why. */}
-                    {keyRefusal ? (
-                      <p className="text-destructive text-[10.5px]">{keyRefusal}</p>
-                    ) : null}
+                    {keyRefusal ? <InlineEditorError notice={keyRefusal} /> : null}
                   </div>
                   <span className="text-muted-foreground text-[10.5px]">
                     Authentication is restricted to this one identity - the agent, and whatever
@@ -926,9 +936,9 @@ export function KeyEditorDialog({ target, onClose }: KeyEditorDialogProps): Reac
               {mode === "edit" && existing ? <StoredKeyRow vaultKey={existing} /> : null}
             </>
           ) : null}
-
-          {error ? <p className="text-destructive text-[11px]">{error}</p> : null}
         </div>
+
+        <EditorErrorLine error={error} />
 
         {/* Override DialogFooter's flex-col-reverse so Cancel stays on the left
             at any width - the same override `HostEditorDialog` in `src/modules/hosts/HostEditorDialog.tsx` uses. */}

@@ -11,7 +11,12 @@ import {
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Combobox, type ComboboxOption } from "@/modules/hosts/editor/Combobox";
-import { Field, ToggleButton } from "@/modules/hosts/editor/FormControls";
+import {
+  EditorErrorLine,
+  Field,
+  ToggleButton,
+  useEditorError,
+} from "@/modules/hosts/editor/FormControls";
 import { SECRET_STORE_LOCATIONS } from "@/modules/hosts/editor/secretStoreCopy";
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -91,7 +96,7 @@ export function IdentityEditorDialog({
   const [existing, setExisting] = useState<VaultIdentity | null>(null);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { error, setError, setValidation, clearValidation } = useEditorError();
 
   const token = tokenFor(target);
   /** The token whose load has been applied - see `HostEditorDialog.tsx`'s
@@ -141,7 +146,10 @@ export function IdentityEditorDialog({
     void load();
   }, [target, token]);
 
-  const patch = (p: Partial<IdentityDraft>) => setDraft((d) => ({ ...d, ...p }));
+  const patch = (p: Partial<IdentityDraft>) => {
+    clearValidation();
+    setDraft((d) => ({ ...d, ...p }));
+  };
 
   const keyOptions: ComboboxOption[] = useMemo(
     () => [
@@ -171,7 +179,7 @@ export function IdentityEditorDialog({
     setError(null);
     const invalid = validateIdentityDraft(draft);
     if (invalid) {
-      setError(invalid);
+      setValidation(invalid);
       return;
     }
     setSaving(true);
@@ -382,9 +390,9 @@ export function IdentityEditorDialog({
               </Field>
             </>
           ) : null}
-
-          {error ? <p className="text-destructive text-[11px]">{error}</p> : null}
         </div>
+
+        <EditorErrorLine error={error} />
 
         <DialogFooter>
           <DialogClose asChild>

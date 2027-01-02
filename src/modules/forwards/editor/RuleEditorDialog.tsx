@@ -10,7 +10,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Combobox, type ComboboxOption } from "@/modules/hosts/editor/Combobox";
-import { Field, ToggleButton } from "@/modules/hosts/editor/FormControls";
+import {
+  EditorErrorLine,
+  Field,
+  InlineEditorError,
+  ToggleButton,
+  useEditorError,
+} from "@/modules/hosts/editor/FormControls";
 import { savedHostOptions } from "@/modules/hosts/editor/hostOptions";
 import { findHost } from "@/modules/hosts/store";
 import { isSshHost, type Host } from "@/modules/hosts/types";
@@ -111,12 +117,17 @@ export function RuleEditorDialog({
   /** The generic save/IPC error, rendered at the bottom because it belongs to
    *  neither field. Never the store's host refusal; see {@link hostError}
    *  below. */
-  const [error, setError] = useState<string | null>(null);
+  const { error, setError, setValidation, clearValidation } = useEditorError();
   /** The SSH host field's own error: "no host chosen", or the store's refusal
    *  for a saved rule whose host was deleted or turned into an RDP host in
    *  another window. Rendered under the SSH host field, never at the
    *  bottom. */
-  const [hostError, setHostError] = useState<string | null>(null);
+  const {
+    error: hostError,
+    setError: setHostError,
+    setValidation: setHostValidation,
+    clearValidation: clearHostValidation,
+  } = useEditorError();
 
   const token = tokenFor(target);
   /** The token whose load has been applied - see `HostEditorDialog.tsx`'s
@@ -167,7 +178,11 @@ export function RuleEditorDialog({
     void load();
   }, [target, token]);
 
-  const patch = (p: Partial<RuleDraft>) => setDraft((d) => ({ ...d, ...p }));
+  const patch = (p: Partial<RuleDraft>) => {
+    clearValidation();
+    clearHostValidation();
+    setDraft((d) => ({ ...d, ...p }));
+  };
 
   const sshHosts = useMemo(() => hosts.filter(isSshHost), [hosts]);
   const hostOptions: ComboboxOption[] = useMemo(
@@ -184,12 +199,12 @@ export function RuleEditorDialog({
     setHostError(null);
 
     if (!draft.hostId) {
-      setHostError("Choose an SSH host to carry this rule.");
+      setHostValidation("Choose an SSH host to carry this rule.");
       return;
     }
     const invalid = validateRuleDraft(draft);
     if (invalid) {
-      setError(invalid);
+      setValidation(invalid);
       return;
     }
 
@@ -334,9 +349,7 @@ export function RuleEditorDialog({
                     emptyLabel="No host found."
                   />
                 )}
-                {hostError ? (
-                  <span className="text-destructive text-[10.5px]">{hostError}</span>
-                ) : null}
+                {hostError ? <InlineEditorError notice={hostError} /> : null}
               </Field>
 
               <Field label="Type">
@@ -505,9 +518,9 @@ export function RuleEditorDialog({
               </Field>
             </>
           ) : null}
-
-          {error ? <p className="text-destructive text-[11px]">{error}</p> : null}
         </div>
+
+        <EditorErrorLine error={error} />
 
         <DialogFooter>
           <DialogClose asChild>

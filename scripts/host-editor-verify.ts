@@ -136,7 +136,10 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
+import { afterEdit, useEditorError } from "../src/modules/hosts/editor/FormControls";
 
 import {
   forgetKeyNote,
@@ -4083,6 +4086,127 @@ console.log("\n[13] the key body says what BLANK does, and blank here is also th
   //          end anchor could have voided the check rather than tightened it;
   //          it still catches its own defect, and `keyBodyHelp` is now outside
   //          the region whose text can satisfy it.
+}
+
+console.log("\n[14] editor draft changes dismiss validation, not failures");
+{
+  const name = findOpeningElementsByTag(editorSf, "Input", editorSf).find(
+    (el) => jsxAttrExprText(el, "value", editorSf) === "shared.name",
+  );
+  const patch = findConstArrowBody(editorSf, "patchShared");
+  check(
+    "Host Name onChange reaches the validation clear",
+    !!name &&
+      norm(jsxAttrExprText(name, "onChange", editorSf) ?? "").includes(
+        "patchShared({name:e.target.value})",
+      ) &&
+      !!patch &&
+      findCalls(patch, editorSf, ["clearValidation"]).length === 1,
+  );
+
+  const dialog = (path: string) =>
+    ts.createSourceFile(path, read("src/modules/" + path), ts.ScriptTarget.ESNext, true);
+  const rule = dialog("forwards/editor/RuleEditorDialog.tsx");
+  for (const sf of [
+    editorSf,
+    dialog("vault/editor/IdentityEditorDialog.tsx"),
+    dialog("vault/editor/KeyEditorDialog.tsx"),
+    rule,
+  ]) {
+    for (const action of sf === editorSf ? ["save", "runTest"] : ["save"]) {
+      const body = findConstArrowBody(sf, action);
+      check(
+        sf.fileName + ": " + action + " marks the validator result as validation",
+        !!body &&
+          findCalls(body, sf, ["setValidation"]).some((c) => argTexts(c, sf)[0] === "invalid"),
+      );
+    }
+    const edits = findConstArrowBody(sf, sf === editorSf ? "patchSshCred" : "patch");
+    check(
+      sf.fileName + ": patch clears only validation",
+      !!edits &&
+        findCalls(edits, sf, ["clearValidation"]).length === 1 &&
+        findCalls(edits, sf, ["setError", "setHostError"]).length === 0,
+    );
+  }
+  const seeds = findCalls(editorSf, editorSf, ["seedSshSecrets"]);
+  check(
+    "load and detach report late keychain errors as failures",
+    seeds.length === 2 &&
+      seeds.every(
+        (c) =>
+          findObjectLiteralProperties(c, ["onError"])[0]?.initializer.getText(editorSf) ===
+          "setError",
+      ),
+  );
+  const picker = findOpeningElementsByTag(rule, "Combobox", rule).find(
+    (el) => jsxAttrExprText(el, "value", rule) === "draft.hostId",
+  );
+  const rulePatch = findConstArrowBody(rule, "patch");
+  check(
+    "choosing a rule host also clears host validation",
+    !!picker &&
+      norm(jsxAttrExprText(picker, "onChange", rule) ?? "").includes("patch({hostId})") &&
+      !!rulePatch &&
+      findCalls(rulePatch, rule, ["clearHostValidation"]).length === 1,
+  );
+  const ruleSave = findConstArrowBody(rule, "save");
+  check(
+    "a missing rule host is validation but a rejected host is a failure",
+    !!ruleSave &&
+      findCalls(ruleSave, rule, ["setHostValidation"]).length === 1 &&
+      findCalls(ruleSave, rule, ["setHostError"]).some((c) => argTexts(c, rule)[0] === "message"),
+  );
+
+  const message = "Name is required";
+  const validation = { kind: "validation", message } as const;
+  const failure = { kind: "failure", message } as const;
+  check("first edit dismisses validation", afterEdit(validation) === null);
+  check(
+    "an edit after reset or while a save is pending leaves the slot empty",
+    afterEdit(null) === null,
+  );
+  check(
+    "edits after a save rejection or late seed preserve even identical failure text",
+    afterEdit(failure) === failure,
+  );
+  // Queue both writes before the next render so a clear based on captured state fails.
+  function noticeAfter(update: (slot: ReturnType<typeof useEditorError>) => void) {
+    let first = true;
+    function Probe() {
+      const slot = useEditorError();
+      if (first) {
+        first = false;
+        update(slot);
+      }
+      return slot.error?.message ?? null;
+    }
+    return renderToStaticMarkup(createElement(Probe));
+  }
+  check(
+    "edit while saving, then rejection",
+    noticeAfter(({ setError, clearValidation }) => {
+      setError(null);
+      clearValidation();
+      setError(message);
+    }) === message,
+  );
+  check(
+    "late seed failure replaces validation and survives editing",
+    noticeAfter(({ setValidation, setError, clearValidation }) => {
+      setValidation(message);
+      setError(message);
+      clearValidation();
+    }) === message,
+  );
+  check(
+    "a retry replaces the failure with dismissible validation",
+    noticeAfter(({ setValidation, setError, clearValidation }) => {
+      setError(message);
+      setValidation(message);
+      clearValidation();
+    }) === "",
+  );
 }
 
 console.log(failed === 0 ? "\nAll host-editor checks passed." : `\n${failed} check(s) FAILED.`);

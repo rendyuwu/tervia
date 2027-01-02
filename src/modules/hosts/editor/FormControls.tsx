@@ -1,4 +1,46 @@
-import type { ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+
+type EditorError = { kind: "validation" | "failure"; message: string };
+
+export function afterEdit(error: EditorError | null): EditorError | null {
+  return error?.kind === "validation" ? null : error;
+}
+
+export function useEditorError() {
+  const [error, setNotice] = useState<EditorError | null>(null);
+  return {
+    error,
+    setError: (message: string | null) =>
+      setNotice(message === null ? null : { kind: "failure", message }),
+    setValidation: (message: string) => setNotice({ kind: "validation", message }),
+    clearValidation: () => setNotice(afterEdit),
+  };
+}
+
+export function EditorErrorLine({ error }: { error: EditorError | null }) {
+  return error ? (
+    <p
+      role="alert"
+      tabIndex={0}
+      className="text-destructive max-h-24 shrink-0 overflow-y-auto text-[11px] [overflow-wrap:anywhere] focus-visible:outline"
+    >
+      {error.message}
+    </p>
+  ) : null;
+}
+
+/** Keep field-specific refusals by the control they refer to, even on a retry. */
+export function InlineEditorError({ notice }: { notice: EditorError | string }) {
+  const line = useRef<HTMLParagraphElement>(null);
+  useLayoutEffect(() => {
+    line.current?.scrollIntoView({ block: "nearest" });
+  }, [notice]);
+  return (
+    <p ref={line} role="alert" className="text-destructive text-[10.5px] [overflow-wrap:anywhere]">
+      {typeof notice === "string" ? notice : notice.message}
+    </p>
+  );
+}
 
 // The two presentational primitives both connection dialogs carried a private
 // copy of. Shared here because the merged editor needs each of them twice - the
