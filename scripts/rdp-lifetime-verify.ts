@@ -351,7 +351,7 @@ for (const outcome of ["success", "failure"]) {
 }
 
 // ---------------------------------------------------------------------------
-console.log("\n[2] every held set the pane keeps is released on blur");
+console.log("\n[2] input belongs to a live connection and held keys are released on blur");
 {
   // Whatever they are called and however many there are. A fourth set added
   // later and left out of any of the three places below fails this.
@@ -435,13 +435,61 @@ console.log("\n[2] every held set the pane keeps is released on blur");
     check(`${set} is cleared by releaseAll`, releaseAll.includes(`${set}.current.clear()`));
   }
 
-  // A redial starts from nothing held: the server has a fresh session and the
-  // old record would make the first release of a carried-over key a no-op.
-  const reset = between(paneSrc, 'setStatus({ kind: "connecting" });', "void (async () => {");
-  check("the redial reset was found", reset.length > 50, reset.length);
+  // Blur and the header chord bypass the DOM handlers' connected check.
+  const admission = norm(queue);
+  check(
+    "the queue gates only on readiness before manual takeover, batching or scheduling",
+    admission.startsWith(
+      "constqueueInput=useCallback((event:RdpInputEvent)=>{if(!inputReady.current)return;",
+    ) && count(admission, /return;/g) === 1,
+  );
+  const connected = between(pane, "onConnected:", "onCertPrompt:");
+  check(
+    "only a live connected event admits input, even before the open reply",
+    pane.includes("constinputReady=useRef(false)") &&
+      count(pane, /inputReady\.current=true/g) === 1 &&
+      connected.includes("=>{if(!alive)return;") &&
+      connected.includes('inputReady.current=true;setStatus({kind:"connected"})'),
+  );
+  const flush = between(pane, "constflushInput=", "constqueueInput=");
+  check(
+    "early input retries before draining the queue, and refused batches stay session-local",
+    between(flush, "if(!session||inFlight.current){", "constbatch=pendingRef.current;").includes(
+      "requestAnimationFrame(flushInput);return;}",
+    ) && flush.includes("if(accepted||sessionRef.current!==session)return;"),
+  );
+  const reset = between(pane, "functionstopInput(){", "}");
+  check(
+    "stopping input closes admission, discards the queue and cancels the pending frame",
+    reset.includes("inputReady.current=false;") &&
+      reset.includes("sessionRef.current=null;") &&
+      reset.includes("pendingRef.current=[];") &&
+      reset.includes("if(flushHandle.current!==null)cancelAnimationFrame(flushHandle.current);") &&
+      reset.includes("flushHandle.current=null;"),
+  );
   for (const set of held) {
-    check(`${set} is cleared when the pane redials`, reset.includes(`${set}.current.clear()`));
+    check(`${set} is cleared when input stops`, reset.includes(`${set}.current.clear()`));
   }
+  check("redial starts disabled", pane.includes('stopInput();setStatus({kind:"connecting"})'));
+  const disconnect = between(pane, "onDisconnected:", "onError:");
+  check(
+    "disconnect stops input before showing the ended overlay",
+    between(disconnect, "if(!alive)return;alive=false;", "setStatus(").includes("stopInput();"),
+  );
+  const reply = between(pane, "onError:", "sessionRef.current=opened;");
+  check(
+    "an error alone keeps input live and a late open closes before publishing its session",
+    !reply.includes("stopInput();") &&
+      reply.includes("if(!alive){voidopened.close().catch(") &&
+      reply.includes("return;}session=opened;"),
+  );
+  const failure = between(pane, "sessionRef.current=opened;", "})();");
+  check(
+    "a failed open stops only its own attempt",
+    failure.includes("catch(e){") &&
+      failure.includes("if(alive){alive=false;stopInput();setStatus("),
+  );
+  check("cleanup stops input", pane.includes("return()=>{alive=false;stopInput();"));
 
   // Forward-looking: a new "down" input kind must record what it pressed, or
   // `releaseAll` cannot know about it however many sets exist.
