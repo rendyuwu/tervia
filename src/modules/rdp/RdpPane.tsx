@@ -357,6 +357,8 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
 
   // ------------------------------------------------------------------- input
 
+  // The connected event can arrive before openRdp returns the session handle.
+  const inputReady = useRef(false);
   const pendingRef = useRef<RdpInputEvent[]>([]);
   const flushHandle = useRef<number | null>(null);
   /** One batch on the wire at a time. A rejected batch goes back to the head of
@@ -390,11 +392,8 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
     // `inFlight` stuck true.
     const session = sessionRef.current;
     if (!session || inFlight.current) {
-      // Rescheduled, not cleared: input queued before `openRdp` resolves is
-      // kept rather than dropped. The loop is bounded at both ends - the
-      // unmount effect cancels the frame, and both teardown paths empty
-      // `pendingRef` as they null `sessionRef`, so a pane left sitting on its
-      // "ended" overlay stops on the next frame instead of spinning.
+      // Keep early input in order until the session or previous send resolves.
+      // stopInput cancels the retry if the attempt ends first.
       if (flushHandle.current === null) flushHandle.current = requestAnimationFrame(flushInput);
       return;
     }
@@ -422,6 +421,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
 
   const queueInput = useCallback(
     (event: RdpInputEvent) => {
+      if (!inputReady.current) return;
       const session = sessionRef.current;
       if (session) assistant.manualInput(leafId, session.id, event.kind);
       const pending = pendingRef.current;
@@ -573,13 +573,6 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
   // between the two would otherwise focus a torn-down pane's host element.
   useEffect(() => () => paneCaret.release(leafId), [leafId]);
 
-  useEffect(
-    () => () => {
-      if (flushHandle.current !== null) cancelAnimationFrame(flushHandle.current);
-    },
-    [],
-  );
-
   /** Pointer coordinates -> remote pixel, or null in the letterbox bars. */
   const mapPoint = useCallback((clientX: number, clientY: number) => {
     const host = hostRef.current;
@@ -648,14 +641,23 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
     // "disconnected" that follows it.
     let lastError: string | null = null;
 
+    function stopInput() {
+      inputReady.current = false;
+      sessionRef.current = null;
+      pendingRef.current = [];
+      heldKeys.current.clear();
+      heldUnicode.current.clear();
+      heldButtons.current.clear();
+      if (flushHandle.current !== null) cancelAnimationFrame(flushHandle.current);
+      flushHandle.current = null;
+    }
+
+    stopInput();
     setStatus({ kind: "connecting" });
     fbRef.current = null;
     fitRef.current = false;
     lastFitRef.current = null;
     clearTimeout(fitTimer.current);
-    heldKeys.current.clear();
-    heldUnicode.current.clear();
-    heldButtons.current.clear();
 
     void (async () => {
       const found = (await listHosts()).find((h) => h.id === connectionId);
@@ -728,6 +730,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
             onConnected: (width, height, fingerprint) => {
               if (!alive) return;
               resetFramebuffer(width, height);
+              inputReady.current = true;
               setStatus({ kind: "connected" });
               claim?.connected();
               scheduleComposite();
@@ -784,12 +787,8 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
             onDisconnected: (reason) => {
               if (!alive) return;
               alive = false;
+              stopInput();
               claim?.dispose();
-              sessionRef.current = null;
-              // Input for a dead session is meaningless, and leaving it queued
-              // would keep `flushInput` rescheduling against a session that is
-              // never coming back.
-              pendingRef.current = [];
               setStatus({ kind: "closed", reason: lastError || reason });
               // Nothing is riding the tunnel any more, and the pane stays
               // mounted on its "ended" overlay for as long as the user leaves
@@ -830,16 +829,18 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         // sees for "no route to 3389" is the SSH one that explains it.
         releaseDial();
         claim?.dispose();
-        if (alive)
+        if (alive) {
+          alive = false;
+          stopInput();
           setStatus({ kind: "error", message: e instanceof Error ? e.message : String(e) });
+        }
       }
     })();
 
     return () => {
       alive = false;
+      stopInput();
       claim?.dispose();
-      sessionRef.current = null;
-      pendingRef.current = [];
       // A pending request must not fire against a session that is going away.
       fitRef.current = false;
       clearTimeout(fitTimer.current);
