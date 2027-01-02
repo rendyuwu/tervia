@@ -72,6 +72,9 @@
  *     republish; doing it for a record that was already complete costs those
  *     three PER PULL, forever, and nothing local looks wrong while it happens.
  *
+ * 11. A PASS BESIDE A SETTINGS CHANGE. It sends the new login to the old server,
+ *     or a key body that was just switched off, and every later pass looks right.
+ *
  * TWO CHECKS READ SOURCE TEXT, AND THAT IS THE ONLY READING AVAILABLE. There is
  * no DOM in this suite - every `scripts/*-verify.ts` runs under plain `tsx`, and
  * nothing in `devDependencies` can render a component - so a claim about what
@@ -90,12 +93,12 @@ import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
 import { markDirty } from "../src/lib/dirtySink";
-import type { FileKeyValueStore } from "../src/lib/fileKeyValueStore";
+import { createFileKeyValueStore, type FileKeyValueStore } from "../src/lib/fileKeyValueStore";
 import { createWriteQueue, type RecoveredStoreIo } from "../src/lib/recoveredStore";
 import { TOMBSTONE_TTL_MS, TOMBSTONES_KEY, type Tombstone } from "../src/lib/tombstones";
 import { createForwardStore } from "../src/modules/forwards/store";
 import { FORWARDS_KEY, RULE_TOMBSTONE_KIND, type ForwardRule } from "../src/modules/forwards/types";
-import { createHostsStore } from "../src/modules/hosts/store";
+import { createHostsStore, hostsStore } from "../src/modules/hosts/store";
 import {
   HOSTS_KEY,
   HOST_GROUPS_KEY,
@@ -106,22 +109,27 @@ import {
 } from "../src/modules/hosts/types";
 import { DEVICE_LOCAL_FIELDS } from "../src/modules/sync/envelope";
 import { createScheduler } from "../src/modules/sync/scheduler";
+import { removeSecrets, saveSync, turnSyncOff, type SyncChangeIo } from "../src/modules/sync/slot";
 import { createSyncSettingsStore, type SyncSettingsStore } from "../src/modules/sync/store";
 import {
   DEFAULT_SYNC_CONFIG,
   EMPTY_SYNC_STATUS,
+  PUSH_DEBOUNCE_MS,
   SYNC_CONFIG_KEY,
   SYNC_DIRTY_KEY,
   SYNC_ETAGS_KEY,
   SYNC_REQUEST_EVENT,
   SYNC_STATUS_KEY,
+  SYNC_STORE_PATH,
   WIRE_VERSION,
-  namesTheSameRemote,
   type Envelope,
   type PullReport,
   type PushReport,
   type Reconciled,
   type SyncCommands,
+  type SyncConfig,
+  type SyncConfigureArgs,
+  type SyncRequest,
   type SyncStatus,
 } from "../src/modules/sync/types";
 import type { SecretsIo } from "../src/modules/vault/adapters";
@@ -137,6 +145,7 @@ import {
   VAULT_KEYRING_SERVICE,
   VAULT_KEYS_KEY,
   VAULT_KEY_SECRET_FIELDS,
+  VAULT_STORE_PATH,
   vaultAccount,
   type VaultIdentity,
   type VaultKey,
@@ -315,6 +324,8 @@ function harness(
     identities?: VaultIdentity[];
     vaultKeys?: VaultKey[];
     rules?: ForwardRule[];
+    /** Defaults to a remote that was compared before. An empty map is one that
+     *  was not, and a push to it pulls first. */
     etags?: Record<string, string>;
     pull?: PullReport;
     /** One report per pull, in order, for a check that needs two consecutive
@@ -355,7 +366,7 @@ function harness(
       enabled: seed.enabled ?? true,
       carrySecrets: seed.carrySecrets ?? false,
     },
-    [SYNC_ETAGS_KEY]: seed.etags ?? {},
+    [SYNC_ETAGS_KEY]: seed.etags ?? { "host:h-seen": "e" },
     ...(seed.dirty ? { [SYNC_DIRTY_KEY]: seed.dirty } : {}),
     ...(seed.status ? { [SYNC_STATUS_KEY]: seed.status } : {}),
   });
@@ -433,10 +444,14 @@ function harness(
   });
 
   const released: string[] = [];
+  let failures = 0;
   const scheduler = createScheduler({
     label: seed.label ?? "main",
     commands,
     settings,
+    onFailed: () => {
+      failures++;
+    },
     stores: { hosts, vault, forwards },
     readKeySecrets: seed.readKeySecrets,
     inspectKey: seed.inspectKey,
@@ -468,6 +483,8 @@ function harness(
     failPush: (reason: string | null): void => {
       failPush = reason;
     },
+    /** How often the user was told that sync fails. */
+    failures: (): number => failures,
     settings,
     /** The bytes on disk, for a check that has to play the other webview. */
     settingsFile: settingsData.file,
@@ -1561,7 +1578,7 @@ async function c4(): Promise<void> {
   // substring search for a word: "stale" appears in this file's prose, and a
   // check a comment can satisfy is a check that survives the markup being
   // deleted.
-  check("the section is still the component", /export function SyncSection\(\)/.test(source), true);
+  check("the section is still the component", /export function SyncSection\(\{/.test(source), true);
   check(
     "the stale list is rendered off the status it loaded",
     /\{status\.stale\.length > 0 \? \(/.test(source),
@@ -1607,12 +1624,12 @@ async function c4(): Promise<void> {
   );
   check(
     "a request is emitted as the sync event",
-    /void emit\(SYNC_REQUEST_EVENT, what\)/.test(source),
+    /emit\(SYNC_REQUEST_EVENT, what\)/.test(source),
     true,
   );
   check(
     "and the control under that exact label asks for the pass",
-    /onClick=\{\(\) => request\("pull"\)\}\s*>\s*Pull now\s*</.test(source),
+    /onClick=\{\(\) => void request\("pull"\)\}\s*>\s*Pull now\s*</.test(source),
     true,
   );
 }
@@ -1908,6 +1925,8 @@ async function c10(): Promise<void> {
   // baseline is enough to lose the configuration.
   await writing.hosts.upsertHost(host("h-1", { name: "renamed" }));
   await writing.fire();
+  // Its last writes end a little later, and the sweep below reads one trace.
+  await settle();
   check(
     "a pass's own writes do not carry a stale configuration back over the user's",
     writing.settingsFile[SYNC_CONFIG_KEY],
@@ -1943,45 +1962,6 @@ async function c10(): Promise<void> {
   const pushed = await pass((h) => h.scheduler.pushNow());
   check("a push touches the settings file", pushed.operations > 0, true);
   check("and every operation in it drops the cache first", pushed.unpaired, []);
-}
-
-async function c11(): Promise<void> {
-  console.log("\nC11 - a different remote is a different etag map");
-  // The map is keyed `kind:id`, not by object name, so it survives a change of
-  // provider or prefix and reads as current against a remote that has never
-  // held any of those objects - see `namesTheSameRemote`.
-  const at = (over: Partial<typeof DEFAULT_SYNC_CONFIG>) => ({ ...DEFAULT_SYNC_CONFIG, ...over });
-  const s3 = at({ provider: "s3", endpoint: "http://one:9000", bucket: "b", prefix: "p" });
-  check("the same four fields are the same remote", namesTheSameRemote(s3, { ...s3 }), true);
-  check(
-    "and region, cas and the carry toggle are not part of the address",
-    namesTheSameRemote(s3, { ...s3, region: "eu-west-1", cas: true, carrySecrets: true }),
-    true,
-  );
-  for (const [field, value] of [
-    ["provider", "webdav"],
-    ["endpoint", "http://two:9000"],
-    ["bucket", "other"],
-    ["prefix", "dav1"],
-  ] as const) {
-    check(
-      `a new ${field} is a new remote`,
-      namesTheSameRemote(s3, { ...s3, [field]: value }),
-      false,
-    );
-  }
-
-  // AND THE SETTINGS WINDOW ACTS ON IT, before it stores the configuration that
-  // renames the remote: the pull that Save requests must not be able to start
-  // on the old map.
-  const source = withoutComments(readFileSync(resolve(ROOT, SYNC_SECTION), "utf8"));
-  check(
-    "the map is emptied under the guard, before the new address is stored",
-    /namesTheSameRemote\([\s\S]*?\)\s*\)\s*\{\s*await settings\.writeEtags\(\{\}\);\s*\}\s*await settings\.writeConfig\(config\);/.test(
-      source,
-    ),
-    true,
-  );
 }
 
 async function quarantinedHost() {
@@ -2252,7 +2232,626 @@ async function slowConfigure() {
   clearMocks();
 }
 
+// ---------------------------------------------------------------------------
+// D - a settings change and a pass never overlap
+// ---------------------------------------------------------------------------
+
+/** `navigator.locks` with its one queue, and a way to lose a waiting window. */
+function fakeLocks() {
+  const tails: Record<string, Promise<void>> = {};
+  let last = { dropped: false };
+  return {
+    request<T>(name: string, work: () => Promise<T>): Promise<T> {
+      const turn = { dropped: false };
+      if (name === "tervia-sync") last = turn;
+      return new Promise<T>((done, fail) => {
+        tails[name] = (tails[name] ?? Promise.resolve()).then(async () => {
+          if (!turn.dropped) await work().then(done, fail);
+        });
+      });
+    },
+    dropLast: () => void (last.dropped = true),
+  };
+}
+
+/** A step that waits for `open`, and fails if that names a reason. */
+function gate() {
+  let open!: (reason?: string) => void;
+  const wait = new Promise<void>((done, fail) => {
+    open = (reason) => (reason ? fail(new Error(reason)) : done());
+  });
+  return { open, step: () => wait };
+}
+
+/** The login `name` in the accounts of both providers. */
+const login = (name: string): Record<string, string> =>
+  Object.fromEntries(
+    ["webdavUsername", "webdavPassword", "accessKeyId", "secretAccessKey"].map((account) => [
+      account,
+      `dummy-${name}`,
+    ]),
+  );
+const at = (name: string, over: Partial<SyncConfig> = {}): SyncConfig => ({
+  ...DEFAULT_SYNC_CONFIG,
+  ...{ enabled: true, provider: "webdav", endpoint: `http://${name}`, ...over },
+});
+
+/**
+ * Both windows over one set of files, one keychain and one Rust session: the
+ * real `startSync` behind mocked commands, and the real changes of Settings.
+ * The mock keeps the rules of `write_settings`, `register` and `Transfer`.
+ */
+async function twoWindows(config: SyncConfig, locks: object | null = fakeLocks()) {
+  const files: Record<string, string> = {
+    [SYNC_STORE_PATH]: JSON.stringify({ config }),
+    [VAULT_STORE_PATH]: JSON.stringify({ keys: [keyRecord({ id: "k-d", hasPrivateKey: true })] }),
+  };
+  const body = { [vaultAccount("k-d", KEY_PRIVATE_KEY_FIELD)]: "dummy-body" };
+  const keychain: Record<string, string> = { passphrase: "dummy", ...body, ...login("a") };
+  let session: { to: string; carries: boolean } | null = null;
+  const due: (() => void)[] = [];
+  const w = {
+    /** Every request, as the server and the login it got. */
+    sent: [] as string[],
+    /** The ids a push carried, and "body" for a private key body. */
+    pushed: [] as string[],
+    /** The map of every pull. */
+    maps: [] as Record<string, string>[],
+    /** The copy of `host:h-1` on the server, for a check that needs one. It
+     *  keeps the newer copy when the tag of a write is not the current one. */
+    server: null as { tag: string; record: Host } | null,
+    /** What a push replaced although the server had a newer copy. */
+    lost: [] as string[],
+    /** Holds the reads of the sync file by `main`, one each, after the bytes. */
+    reads: [] as ReturnType<typeof gate>[],
+    assistantOwed: false,
+    /** What runs before a step answers: a `gate`, or a failure. */
+    steps: {} as Record<string, () => Promise<void>>,
+    saved: () => (JSON.parse(files[SYNC_STORE_PATH]) as { config: SyncConfig }).config,
+    lastError: async () => (await settings.readStatus()).lastError,
+    async request(what: SyncRequest): Promise<void> {
+      await emit(SYNC_REQUEST_EVENT, what);
+      await drain();
+    },
+    /** The edits so far go out by themselves, with no request from Settings. */
+    async debounce(): Promise<void> {
+      for (const fn of due.splice(0)) fn();
+      await drain();
+    },
+    async close(): Promise<void> {
+      stop();
+      await drain();
+      clearMocks();
+      Object.assign(globalThis, { setTimeout: timeout });
+      if (browser) Object.defineProperty(globalThis, "navigator", browser);
+      else Reflect.deleteProperty(globalThis, "navigator");
+    },
+  };
+  const fail = (reason: string) => () => Promise.reject(new Error(reason));
+  const write = (path: string, content: string, settingsWindow: boolean): void => {
+    const next = JSON.parse(content) as { config: SyncConfig };
+    if (path === SYNC_STORE_PATH) {
+      if (!settingsWindow) next.config = w.saved();
+      const { enabled, carrySecrets, endpoint } = next.config;
+      const same = session?.to.startsWith(`${endpoint} `);
+      if (session && !(enabled && carrySecrets && same)) session.carries = false;
+    }
+    files[path] = JSON.stringify(next);
+  };
+
+  const timeout = globalThis.setTimeout;
+  Object.assign(globalThis, {
+    window: { crypto: globalThis.crypto },
+    setTimeout: (fn: () => void, ms?: number) =>
+      ms === PUSH_DEBOUNCE_MS ? due.push(fn) : timeout(fn, ms),
+  });
+  // Replaced whole: Node 20 has none.
+  const browser = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { locks }, configurable: true });
+  mockWindows("main");
+  mockIPC(
+    async (cmd, raw) => {
+      const args = (raw ?? {}) as Record<string, never>;
+      const path = String(args.path).split("/").pop() ?? "";
+      if (cmd === "plugin:path|resolve_directory") return "/mock";
+      if (cmd === "fs_write_file") {
+        if (path === SYNC_STORE_PATH) await w.steps["write in main"]?.();
+        return write(path, args.content, false);
+      }
+      if (cmd === "fs_read_file") {
+        const content = files[path];
+        if (!content) throw new Error("(os error 2)");
+        if (path === SYNC_STORE_PATH) await w.reads.shift()?.step();
+        return { kind: "text", content };
+      }
+      if (cmd === "secrets_get_all") {
+        await w.steps[`read ${String(args.service)}`]?.();
+        return (args.accounts as string[]).map((account) => keychain[account] ?? null);
+      }
+      if (cmd === "sync_configure") {
+        const { config: to } = args.args as SyncConfigureArgs;
+        const request = `${String(to.endpoint)} ${String(to.password ?? to.secretAccessKey)}`;
+        w.sent.push(request);
+        await w.steps[cmd]?.();
+        const { enabled, endpoint, carrySecrets } = w.saved();
+        if (!enabled || endpoint !== to.endpoint) throw new Error("settings changed");
+        session = { to: request, carries: carrySecrets };
+        return;
+      }
+      if (!session) throw new Error(`not configured: ${cmd}`);
+      const own = session;
+      w.sent.push(own.to);
+      const carries = own.carries && args.includeAssistant;
+      if (cmd === "sync_push") {
+        for (const e of args.envelopes as Envelope[]) {
+          w.pushed.push(e.id, ...(e.secrets ? ["body"] : []));
+          const mine = e.record as Host;
+          const tag = w.saved().cas && (args.etags as Record<string, string>)["host:h-1"];
+          if (e.id !== "h-1" || !w.server || (tag && tag !== w.server.tag)) continue;
+          if (mine.updatedAt! < w.server.record.updatedAt!) w.lost.push(w.server.record.name);
+          w.server = { tag: `after ${w.server.tag}`, record: mine };
+        }
+        if (carries) w.assistantOwed = false;
+        return { etags: {}, failed: [] };
+      }
+      const map = args.etags as Record<string, string>;
+      w.maps.push(map);
+      await w.steps[cmd]?.();
+      const report = { ...reportOf([]), assistantOwed: Boolean(carries && w.assistantOwed) };
+      report.etags = { ...map, "host:h-seen": "e" };
+      const mine = (args.envelopes as Envelope[]).find((e) => e.id === "h-1");
+      if (w.server && mine && map["host:h-1"] !== w.server.tag) {
+        const { record, tag } = w.server;
+        const changed = record.updatedAt! > mine.updatedAt!;
+        const republish = record.updatedAt! < mine.updatedAt!;
+        const winner = changed ? { ...mine, record, updatedAt: record.updatedAt } : mine;
+        report.records = [merged("host", "h-1", winner.record, { changed, republish })];
+        report.etags["host:h-1"] = tag;
+      }
+      return report;
+    },
+    { shouldMockEvents: true },
+  );
+
+  const openSettings = () =>
+    createSyncSettingsStore(
+      createFileKeyValueStore(SYNC_STORE_PATH, {
+        dir: async () => "/mock",
+        read: async () => ({ kind: "text", content: files[SYNC_STORE_PATH] }),
+        async write(_path, content) {
+          const { enabled } = (JSON.parse(content) as { config: SyncConfig }).config;
+          await w.steps[enabled ? "write config" : "write off"]?.();
+          write(SYNC_STORE_PATH, content, true);
+        },
+      }),
+    );
+  const settings = openSettings();
+  const io: SyncChangeIo = {
+    started: () => {},
+    openSettings,
+    async setLogin(account, value) {
+      await w.steps["write login"]?.();
+      keychain[account] = value;
+    },
+    request: (what) => emit(SYNC_REQUEST_EVENT, what),
+    disable: async () => void (session = null),
+    purge: async () => w.sent.push("purge"),
+  };
+  const { startSync } = await import("../src/modules/sync/index");
+  const stop = startSync();
+  // The world before this one can have left its session memo behind.
+  await w.request("reset");
+  await w.request("pull");
+  w.sent.length = 0;
+  w.maps.length = 0;
+  return Object.assign(w, { io, settings, fail });
+}
+
+/** `done` flips when the change resolves, which is when Settings says "Saved". */
+function watch(change: Promise<unknown>) {
+  const seen = { done: false, error: "" };
+  void change.then(
+    () => void (seen.done = true),
+    (e: Error) => void (seen.error = e.message),
+  );
+  return seen;
+}
+const SAVED = { done: true, error: "" };
+const WAITS = { done: false, error: "" };
+
+async function d1(): Promise<void> {
+  console.log("\nD1 - a new login never goes to the previous server");
+  for (const provider of ["webdav", "s3"]) {
+    for (const step of ["read tervia-sync", "write config"]) {
+      // A pass between its two reads, then a Save between its two writes.
+      const w = await twoWindows(at("a", { provider }));
+      const held = gate();
+      w.steps[step] = held.step;
+      const passFirst = step === "read tervia-sync";
+      if (passFirst) await w.request("pull");
+      const save = watch(saveSync(w.io, at("b", { provider }), login("b")));
+      await drain();
+      if (!passFirst) await w.request("pull");
+      check(`${provider}, ${step}: nothing is sent while it is held`, w.sent, []);
+      held.open();
+      await drain();
+      check(`${provider}, ${step}: no mixed request`, w.sent.includes("http://a dummy-b"), false);
+      check(`${provider}, ${step}: the new pair is used`, w.sent.at(-1), "http://b dummy-b");
+      check(`${provider}, ${step}: Save finished`, save, SAVED);
+      await w.close();
+    }
+  }
+}
+
+async function d2(): Promise<void> {
+  console.log("\nD2 - no key body after the change is saved");
+  const on = at("a", { carrySecrets: true });
+  const changes: Record<string, (io: SyncChangeIo) => Promise<unknown>> = {
+    "carry off": (io) => saveSync(io, { ...on, carrySecrets: false }, {}),
+    "sync off": turnSyncOff,
+    remove: removeSecrets,
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const w = await twoWindows(on);
+    const held = gate();
+    w.steps[`read ${VAULT_KEYRING_SERVICE}`] = held.step;
+    markDirty([{ kind: KEY_TOMBSTONE_KIND, id: "k-d" }]);
+    await w.debounce();
+    let bodies: string[] = [];
+    const seen = watch(change(w.io).then(() => (bodies = w.pushed.splice(0))));
+    await drain();
+    check(`${name}: waits for the pass`, seen, WAITS);
+    markDirty([{ kind: KEY_TOMBSTONE_KIND, id: "k-d" }]);
+    await w.debounce();
+    held.open();
+    await drain();
+    check(`${name}: the running pass ends first`, [seen, bodies], [SAVED, ["k-d", "body"]]);
+    check(`${name}: no body after it`, w.pushed.includes("body"), false);
+    check(`${name}: and no error`, await w.lastError(), null);
+    await w.close();
+  }
+}
+
+async function d3(): Promise<void> {
+  console.log("\nD3 - what happens while Save waits");
+  for (const reason of [undefined, "the request timed out"]) {
+    const w = await twoWindows(at("a"));
+    const held = gate();
+    w.steps.sync_pull = held.step;
+    await w.request("pull");
+    const save = watch(saveSync(w.io, at("b"), login("b")));
+    await hostsStore.upsertHost(host(`h-${reason}`));
+    await w.debounce();
+    check("the edit and Save wait", [w.pushed, save], [[], WAITS]);
+    delete w.steps.sync_pull;
+    held.open(reason);
+    await drain();
+    check(`both happen after: ${reason}`, [w.pushed, save], [[`h-${reason}`], SAVED]);
+    await w.close();
+  }
+
+  const locks = fakeLocks();
+  const w = await twoWindows(at("a"), locks);
+  const held = gate();
+  w.steps.sync_pull = held.step;
+  await w.request("pull");
+  const lost = watch(saveSync(w.io, at("b"), login("b")));
+  locks.dropLast();
+  held.open();
+  await w.request("pull");
+  check("Settings closed: sync goes on", [lost, w.sent.at(-1)], [WAITS, "http://a dummy-a"]);
+  await saveSync(w.io, at("b"), login("b"));
+  await drain();
+  check("and the next Save works", w.sent.at(-1), "http://b dummy-b");
+  await w.close();
+
+  const old = await twoWindows(at("a"), null);
+  old.steps.sync_pull = gate().step;
+  await old.request("pull");
+  const save = watch(saveSync(old.io, at("b"), login("b")));
+  await drain();
+  check("without Web Locks sync runs and Save does not wait", [old.sent.length, save], [2, SAVED]);
+  await old.close();
+}
+
+async function d4(): Promise<void> {
+  console.log("\nD4 - a failing sync is announced once");
+  const h = harness({ hosts: [host("h-1")] });
+  const set = (reason: string | null): void => [h.failPull, h.failPush].forEach((f) => f(reason));
+  set("down");
+  await h.scheduler.pullNow();
+  await h.scheduler.pushNow();
+  await h.hosts.upsertHost(host("h-1", { name: "edit" }));
+  await h.fire();
+  check("two failures around an empty push are one message", h.failures(), 1);
+  set(null);
+  await h.scheduler.pullNow();
+  check("the server is back", [(await h.status()).lastError, await h.dirty()], [null, []]);
+  set("down");
+  await h.scheduler.pullNow();
+  check("the next outage is a new message", h.failures(), 2);
+
+  const failed = [{ kind: "host", id: "h-1", reason: "refused" }];
+  const one = harness({ hosts: [host("h-1")], push: { etags: {}, failed } });
+  await one.hosts.upsertHost(host("h-1", { name: "edit" }));
+  await one.fire();
+  const shown = [one.failures(), (await one.status()).lastError];
+  check("a push that fails for one record is reported", shown, [1, "refused"]);
+}
+
+async function d5(): Promise<void> {
+  console.log("\nD5 - after a Save that failed no pass runs");
+  // The same address, so the etags stay valid and hide an edit made meanwhile.
+  for (const step of ["write off", "write login", "write config"]) {
+    const w = await twoWindows(at("a"));
+    await w.settings.writeEtags({ "host:h-same": "e" });
+    w.steps[step] = w.fail("disk full");
+    const save = watch(saveSync(w.io, at("a"), login("new")));
+    await drain();
+    const untouched = step === "write off";
+    const text = untouched ? "Nothing was changed." : "sync is off until you save again.";
+    const told = ["Not saved.", text, "Reason: disk full"].every((s) => save.error.includes(s));
+    check(`${step}: the message`, [told, save.error.includes("dummy")], [true, false]);
+    await hostsStore.upsertHost(host("h-same"));
+    await w.debounce();
+    await w.request("pull");
+    check(`${step}: passes`, [...new Set(w.sent)], untouched ? ["http://a dummy-a"] : []);
+    if (!untouched) {
+      const remove = watch(removeSecrets(w.io));
+      await drain();
+      check(`${step}: nor Remove`, [remove.done, w.sent], [false, []]);
+    }
+    w.steps = {};
+    w.sent.length = 0;
+    w.maps.length = 0;
+    await saveSync(w.io, at("a"), login("new"));
+    await drain();
+    check(`${step}: the next Save works`, [...new Set(w.sent)], ["http://a dummy-new"]);
+    check(`${step}: and compares every record`, w.maps, [{}]);
+    await w.close();
+  }
+}
+
+async function d6(): Promise<void> {
+  console.log("\nD6 - one part of the settings changes");
+  const a = at("a");
+  const cases: [string, SyncConfig, Record<string, string>, string][] = [
+    ["the password", a, { webdavPassword: "dummy-new", webdavUsername: "" }, "http://a dummy-new"],
+    ["the address", at("b"), {}, "http://b dummy-a"],
+    ["the provider", at("c", { provider: "s3" }), login("c"), "http://c dummy-c"],
+  ];
+  for (const [name, config, logins, want] of cases) {
+    const w = await twoWindows(a);
+    await w.settings.writeEtags({ "host:h-1": "from a" });
+    await saveSync(w.io, config, logins);
+    await drain();
+    check(`only ${name}`, [[...new Set(w.sent)], w.maps], [[want], [{}]]);
+    await w.close();
+  }
+  const w = await twoWindows({ ...a, carrySecrets: true });
+  w.steps.sync_configure = w.fail("the remote answered 401");
+  await saveSync(w.io, { ...a, carrySecrets: true }, login("typo"));
+  await drain();
+  check("a wrong login shows its error", await w.lastError(), "the remote answered 401");
+  await removeSecrets(w.io);
+  check("Remove stores its own switch only", w.saved(), a);
+  await turnSyncOff(w.io);
+  check("so does Sync off", w.saved(), { ...a, enabled: false });
+  await w.close();
+}
+
+async function d7(): Promise<void> {
+  console.log("\nD7 - a waiting pass starts before the pull request of Settings arrives");
+  // The Save ends the session in Rust and leaves the arguments of the memo alone.
+  const on = at("a", { carrySecrets: true });
+  for (const wasOff of [false, true]) {
+    const w = await twoWindows(on);
+    if (wasOff) await turnSyncOff(w.io);
+    const held = gate();
+    w.steps["write config"] = held.step;
+    const request = async (what: SyncRequest) => (what === "pull" ? undefined : w.io.request(what));
+    void saveSync({ ...w.io, request }, on, {});
+    await drain();
+    w.assistantOwed = true;
+    markDirty([{ kind: "assistant", id: "provider" }]);
+    await hostsStore.upsertHost(host(`h-${wasOff}`));
+    await w.debounce();
+    held.open();
+    await drain();
+    const left = [w.pushed, w.assistantOwed, await w.settings.readDirty()];
+    check(`was off ${wasOff}: both edits are sent`, left, [[`h-${wasOff}`], false, []]);
+    check(`was off ${wasOff}: no wrong error`, await w.lastError(), null);
+    await w.close();
+  }
+}
+
+/** An edit of `h-1` in `main` while its copy on the server is as given. */
+async function editOf(w: Awaited<ReturnType<typeof twoWindows>>, server: Partial<SshHost>) {
+  await w.settings.writeEtags({ "host:h-1": "v1" });
+  await hostsStore.upsertHost(host("h-1", { name: "mine" }));
+  await drain();
+  const mine = (await hostsStore.findHost("h-1"))!;
+  w.server = { tag: "v1", record: { ...mine, ...server } as Host };
+  return mine.updatedAt!;
+}
+
+async function d8(): Promise<void> {
+  console.log("\nD8 - an edit around a Save is sent and replaces nothing unseen");
+  for (const timer of ["before", "during", "after"]) {
+    // Without locks the Save has sync off when the timer fires.
+    for (const locks of [fakeLocks(), null]) {
+      const w = await twoWindows(at("a"), locks);
+      await editOf(w, { name: "old", updatedAt: 1 });
+      const held = gate();
+      w.steps["write login"] = held.step;
+      if (timer === "before") await w.debounce();
+      const save = watch(saveSync(w.io, at("a"), login("new")));
+      await drain();
+      if (timer === "during") await w.debounce();
+      held.open();
+      await drain();
+      if (timer === "after") await w.debounce();
+      const name = `timer ${timer} the Save, ${locks ? "locks" : "no locks"}`;
+      check(name, [save, w.server?.record.name], [SAVED, "mine"]);
+      await w.close();
+    }
+    // Sync was off, and another device finished a newer edit meanwhile.
+    const w = await twoWindows(at("a", { provider: "s3", cas: true }));
+    await turnSyncOff(w.io);
+    const stamp = await editOf(w, {});
+    w.server = { tag: "v2", record: host("h-1", { name: "newer", updatedAt: stamp + 1 }) };
+    if (timer === "before") await w.debounce();
+    const held = gate();
+    w.steps["write login"] = held.step;
+    void saveSync(w.io, at("a", { provider: "s3", cas: true }), login("new"));
+    await drain();
+    if (timer === "during") await w.debounce();
+    held.open();
+    await drain();
+    if (timer === "after") await w.debounce();
+    const local = (await hostsStore.findHost("h-1"))?.name;
+    const now = [w.lost, w.server?.record.name, local];
+    check(`timer ${timer} the re-enable: the newer copy wins`, now, [[], "newer", "newer"]);
+    await w.close();
+  }
+
+  const h = harness({ hosts: [host("h-1")], dirty: ["host:h-1"], etags: {} });
+  h.failPull("down");
+  await h.scheduler.pullNow();
+  await h.scheduler.pushNow();
+  check("nothing is sent before a pull worked", [h.calls.push, await h.dirty()], [0, ["host:h-1"]]);
+  h.failPull(null);
+  await h.scheduler.pushNow();
+  // The report has no etags, as for a remote with no records.
+  check("then one push pulls once and sends", h.calls, { pull: 3, push: 1 });
+}
+
+async function d9(): Promise<void> {
+  console.log("\nD9 - a pass does not join a read from before the Save");
+  const w = await twoWindows(at("a"));
+  // Two commits under a running read make the third read the one that counts.
+  const held = [gate(), gate(), gate()];
+  w.reads = [...held];
+  for (const id of ["h-r1", "h-r2", "h-r3"]) {
+    await hostsStore.upsertHost(host(id));
+    await drain();
+    if (id !== "h-r1") held.shift()?.open();
+    await drain();
+  }
+  check("three reads were started", w.reads.length, 0);
+  const save = watch(saveSync(w.io, at("b"), login("b")));
+  await drain();
+  held[0].open();
+  await drain();
+  check("every request has the new pair", [...new Set(w.sent)], ["http://b dummy-b"]);
+  check("and Save finished", save, SAVED);
+  await w.close();
+}
+
+async function d11(): Promise<void> {
+  console.log("\nD11 - a mark and the last write of a Save do not undo each other");
+  for (const provider of ["webdav", "s3"]) {
+    for (const last of ["Save", "mark"]) {
+      const on = at("a", { provider, cas: provider === "s3" });
+      const w = await twoWindows(on);
+      await turnSyncOff(w.io);
+      const stamp = await editOf(w, {});
+      w.server = { tag: "v2", record: host("h-1", { name: "newer", updatedAt: stamp + 1 }) };
+      // A write without conditions replaces the newer copy whatever the map
+      // says, and one with conditions when only another record has a tag.
+      if (on.cas) await w.settings.writeEtags({ "host:h-2": "e" });
+      const [logins, final, mark] = [gate(), gate(), gate()];
+      w.steps["write login"] = logins.step;
+      w.steps["write config"] = final.step;
+      w.steps["write in main"] = mark.step;
+      const save = watch(saveSync(w.io, on, login("new")));
+      await drain();
+      // This push waits for the Save and runs before the pull it asks for.
+      await w.debounce();
+      logins.open();
+      await drain();
+      await hostsStore.upsertHost(host("h-2"));
+      await drain();
+      if (last === "Save") mark.open();
+      if (last === "Save") await drain();
+      final.open();
+      mark.open();
+      await drain();
+      const name = `${provider}, the ${last} lands last`;
+      check(`${name}: everything is compared`, [save, w.maps[0]], [SAVED, {}]);
+      const local = (await hostsStore.findHost("h-1"))?.name;
+      const now = [w.lost, w.server?.record.name, local];
+      check(`${name}: the newer copy wins`, now, [[], "newer", "newer"]);
+      const left = [w.pushed.includes("h-2"), await w.settings.readDirty()];
+      check(`${name}: the other edit is sent`, left, [true, []]);
+      await w.close();
+    }
+  }
+
+  const w = await twoWindows(at("a"));
+  const held = gate();
+  w.steps["write off"] = held.step;
+  const off = watch(turnSyncOff(w.io));
+  await drain();
+  await hostsStore.upsertHost(host("h-3"));
+  await drain();
+  held.open();
+  await drain();
+  const left = [off, w.saved().enabled, await w.settings.readDirty()];
+  check("turning sync off keeps the mark of an edit", left, [SAVED, false, ["host:h-3"]]);
+  await w.close();
+}
+
+function d10(): void {
+  console.log("\nD10 - the Sync tab outlives a change that waits");
+  // A new mount would show the old values, and a second Save would store them
+  // over the first one. The window is not rendered here, so the source is read.
+  const read = (path: string) => withoutComments(readFileSync(resolve(ROOT, path), "utf8"));
+  const app = read("src/settings/SettingsApp.tsx");
+  const section = read(SYNC_SECTION);
+  check(
+    "it stays mounted, hidden, and only the window mounts it",
+    [
+      /\{active === "sync" \|\| keepSync \? \(\s*<div hidden=\{active !== "sync"\}>/.test(app),
+      /<SyncSection visible=\{active === "sync"\} onKeep=\{setKeepSync\} \/>/.test(app),
+      /component: SyncSection/.test(app),
+    ],
+    [true, true, false],
+  );
+  check(
+    "for as long as a change runs or its failure was not seen",
+    /const keep = running !== null \|\| \(error !== null && !visible\);/.test(section),
+    true,
+  );
+  check(
+    "and that failure is scrolled into view, also on return to the tab",
+    [
+      /if \(visible && error !== null\) errorBox\.current\?\.scrollIntoView\(\{ block: "nearest" \}\);\s*\}, \[visible, error\]\);/.test(
+        section,
+      ),
+      /\{error \? \(\s*<div\s+ref=\{errorBox\}/.test(section),
+    ],
+    [true, true],
+  );
+}
+
 async function main(): Promise<void> {
+  // Node 24 has Web Locks of its own, and they answer later than `settle` waits.
+  // `twoWindows` brings the locks for the checks that are about them.
+  Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+  // First, because the stores of the app keep the vault file they read first, and
+  // `slowConfigure` answers every path with one file.
+  await d1();
+  await d2();
+  await d3();
+  await d4();
+  await d5();
+  await d6();
+  await d7();
+  await d8();
+  await d9();
+  d10();
+  await d11();
   await slowConfigure();
   await assistantSync();
   await quarantinedHost();
@@ -2283,7 +2882,6 @@ async function main(): Promise<void> {
   await c8();
   await c9();
   await c10();
-  await c11();
 
   // A pass that failed where no assertion could see it. Asserted last so the
   // group that produced it has already printed.

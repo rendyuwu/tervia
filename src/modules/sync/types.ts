@@ -50,10 +50,15 @@ export const SYNC_WEBDAV_PASSWORD_ACCOUNT = "webdavPassword";
  * events the RUST process emits. `pull` also covers "the configuration
  * changed": a new configuration is only observable by reconciling against it,
  * and a second event whose handler was a subset of this one's would be one more
- * thing to keep in step.
+ * thing to keep in step. `reset` runs no pass: a Save begins, and `main`
+ * has to open its session again after it.
  */
 export const SYNC_REQUEST_EVENT = "tervia:sync-request";
-export type SyncRequest = "pull" | "push";
+export type SyncRequest = "pull" | "push" | "reset";
+
+/** What a failed sync means for the user. */
+export const SYNC_RISK =
+  "Changes on this device may not be on the server, and other devices may have older data. Tervia tries again at the next sync.";
 
 /** Keys inside {@link SYNC_STORE_PATH}. Separate keys rather than one blob, so a
  *  status write and a config write never contend for the same value. */
@@ -121,24 +126,6 @@ export type SyncConfig = {
    */
   carrySecrets: boolean;
 };
-
-/** The fields that say WHICH REMOTE a configuration names. `region` is how the
- *  same bucket is addressed, `cas` and `carrySecrets` are behaviour, `enabled`
- *  is a switch - none of them is an address. */
-const REMOTE_IDENTITY_FIELDS = ["provider", "endpoint", "bucket", "prefix"] as const;
-
-/**
- * Whether two configurations name the same place.
- *
- * A change of address is a change of etag map: its keys are `kind:id`, not
- * object names, so a map filled against the old remote supplies an `If-Match`
- * for objects that never existed on the new one - a whole first pass refused as
- * stale on a conditional-write provider, reported as conflicts that did not
- * happen.
- */
-export function namesTheSameRemote(a: SyncConfig, b: SyncConfig): boolean {
-  return REMOTE_IDENTITY_FIELDS.every((field) => a[field] === b[field]);
-}
 
 /** A device with sync never configured. Off, and naming nothing. */
 export const DEFAULT_SYNC_CONFIG: SyncConfig = {

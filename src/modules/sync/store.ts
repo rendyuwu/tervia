@@ -14,6 +14,7 @@
 
 import type { FileKeyValueStore } from "@/lib/fileKeyValueStore";
 
+import { syncFileTurn } from "./slot";
 import {
   DEFAULT_SYNC_CONFIG,
   EMPTY_SYNC_STATUS,
@@ -55,6 +56,15 @@ export type SyncSettingsStore = {
    * configuration the user just typed.
    */
   writeConfig(config: SyncConfig): Promise<void>;
+  /**
+   * Store a saved configuration and empty the etag map, in one write.
+   *
+   * The map belongs to one remote, so a new address needs an empty one. It is
+   * emptied for the same address too: `runPush` drops the marks of edits made
+   * while sync is off, and a Save turns it off for a moment. Only a pull that
+   * skips nothing finds those edits again.
+   */
+  replaceConfig(config: SyncConfig): Promise<void>;
   /** `kind:id` to etag, as `sync_pull` returned it. */
   readEtags(): Promise<Record<string, string>>;
   writeEtags(etags: Record<string, string>): Promise<void>;
@@ -100,7 +110,8 @@ export function createSyncSettingsStore(io: SyncStoreIo): SyncSettingsStore {
    * built on a baseline read before the user pressed Save, silently reverts the
    * configuration they just entered. Dropping the cache immediately before
    * forces the payload to be built on what the file says NOW, and the pending
-   * key being written survives an invalidation by design.
+   * key being written survives an invalidation by design. {@link write} keeps
+   * that true until the payload is on disk.
    *
    * The cost is one small file read per operation, a few per minute at most. It
    * buys the correctness a cross-window change event would buy, without a
@@ -111,13 +122,26 @@ export function createSyncSettingsStore(io: SyncStoreIo): SyncSettingsStore {
     return op();
   }
 
-  return {
-    readConfig: () => fresh(async () => object(await io.get(SYNC_CONFIG_KEY), DEFAULT_SYNC_CONFIG)),
-    writeConfig: (config) =>
+  /**
+   * Replace these keys in one write, in a turn that both windows share.
+   *
+   * The file is read and written whole. Without the turn, a mark from `main`
+   * that read before the last write of a Save and landed after it put back the
+   * etag map which that Save had just emptied.
+   */
+  function write(values: Record<string, unknown>): Promise<void> {
+    return syncFileTurn(() =>
       fresh(async () => {
-        await io.set(SYNC_CONFIG_KEY, config);
+        for (const [key, value] of Object.entries(values)) await io.set(key, value);
         await io.save();
       }),
+    );
+  }
+
+  return {
+    readConfig: () => fresh(async () => object(await io.get(SYNC_CONFIG_KEY), DEFAULT_SYNC_CONFIG)),
+    writeConfig: (config) => write({ [SYNC_CONFIG_KEY]: config }),
+    replaceConfig: (config) => write({ [SYNC_ETAGS_KEY]: {}, [SYNC_CONFIG_KEY]: config }),
     readEtags: () =>
       fresh(async () => {
         const raw = await io.get(SYNC_ETAGS_KEY);
@@ -130,26 +154,14 @@ export function createSyncSettingsStore(io: SyncStoreIo): SyncSettingsStore {
         }
         return out;
       }),
-    writeEtags: (etags) =>
-      fresh(async () => {
-        await io.set(SYNC_ETAGS_KEY, etags);
-        await io.save();
-      }),
+    writeEtags: (etags) => write({ [SYNC_ETAGS_KEY]: etags }),
     readDirty: () =>
       fresh(async () => {
         const raw = await io.get(SYNC_DIRTY_KEY);
         return Array.isArray(raw) ? raw.filter((s): s is string => typeof s === "string") : [];
       }),
-    writeDirty: (slots) =>
-      fresh(async () => {
-        await io.set(SYNC_DIRTY_KEY, slots);
-        await io.save();
-      }),
+    writeDirty: (slots) => write({ [SYNC_DIRTY_KEY]: slots }),
     readStatus: () => fresh(async () => object(await io.get(SYNC_STATUS_KEY), EMPTY_SYNC_STATUS)),
-    writeStatus: (status) =>
-      fresh(async () => {
-        await io.set(SYNC_STATUS_KEY, status);
-        await io.save();
-      }),
+    writeStatus: (status) => write({ [SYNC_STATUS_KEY]: status }),
   };
 }

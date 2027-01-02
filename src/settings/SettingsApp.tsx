@@ -51,13 +51,14 @@ const TABS: {
   id: SettingsTab;
   label: string;
   icon: LucideIcon;
-  component: ComponentType;
+  /** Absent for Sync, which the window renders itself. */
+  component?: ComponentType;
 }[] = [
   { id: "general", label: "General", icon: Settings, component: GeneralSection },
   { id: "code-editor", label: "Code Editor", icon: Code, component: CodeEditorSection },
   { id: "theme", label: "Theme", icon: Palette, component: ThemeSection },
   { id: "shortcuts", label: "Shortcuts", icon: Keyboard, component: ShortcutsSection },
-  { id: "sync", label: "Sync", icon: RefreshCw, component: SyncSection },
+  { id: "sync", label: "Sync", icon: RefreshCw },
   { id: "about", label: "About", icon: Info, component: AboutSection },
 ];
 
@@ -123,6 +124,7 @@ class SectionErrorBoundary extends Component<
 export function SettingsApp() {
   const [active, setActive] = useState<SettingsTab>(readInitialTab);
   const init = usePreferencesStore((s) => s.init);
+  const [keepSync, setKeepSync] = useState(false);
   const ActiveSection = TABS.find((t) => t.id === active)?.component;
 
   useEffect(() => {
@@ -203,6 +205,17 @@ export function SettingsApp() {
               <SectionErrorBoundary tabId={active}>
                 <Suspense fallback={null}>{ActiveSection && <ActiveSection />}</Suspense>
               </SectionErrorBoundary>
+              {/* Apart from the other tabs, so none of them can unmount it while a
+                  change of the sync settings is under way. */}
+              {active === "sync" || keepSync ? (
+                <div hidden={active !== "sync"}>
+                  <SectionErrorBoundary tabId={active}>
+                    <Suspense fallback={null}>
+                      <SyncSection visible={active === "sync"} onKeep={setKeepSync} />
+                    </Suspense>
+                  </SectionErrorBoundary>
+                </div>
+              ) : null}
             </div>
           </div>
         </main>

@@ -40,7 +40,7 @@ fn enabled(settings: &Value) -> bool {
     settings["config"]["enabled"] == true && settings["config"]["carrySecrets"] == true
 }
 
-// Mirror namesTheSameRemote. WebDAV never sends the hidden S3 bucket.
+// The fields that name a remote. WebDAV never sends the hidden S3 bucket.
 #[derive(Clone)]
 pub(super) struct Remote {
     pub provider: String,

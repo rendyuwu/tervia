@@ -16,7 +16,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { ChevronDown } from "lucide-react";
-import { useEffect, useMemo, useState, type ComponentProps } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -29,6 +29,13 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { createFileKeyValueStore } from "@/lib/fileKeyValueStore";
 import { tauriStoreFileIo } from "@/lib/storeRecovery";
+import {
+  reasonOf,
+  removeSecrets,
+  saveSync,
+  turnSyncOff,
+  type SyncChangeIo,
+} from "@/modules/sync/slot";
 import { createSyncSettingsStore } from "@/modules/sync/store";
 import {
   DEFAULT_SYNC_CONFIG,
@@ -37,11 +44,11 @@ import {
   SYNC_KEYRING_SERVICE,
   SYNC_PASSPHRASE_ACCOUNT,
   SYNC_REQUEST_EVENT,
+  SYNC_RISK,
   SYNC_SECRET_ACCESS_KEY_ACCOUNT,
   SYNC_STORE_PATH,
   SYNC_WEBDAV_PASSWORD_ACCOUNT,
   SYNC_WEBDAV_USERNAME_ACCOUNT,
-  namesTheSameRemote,
   type SyncConfig,
   type SyncRequest,
   type SyncStatus,
@@ -102,13 +109,20 @@ const NO_SECRETS: SecretPresence = {
   webdavPassword: false,
 };
 
-/** What a rejected `invoke` or store call is worth showing. Tauri rejects with a
- *  bare string, so `String(e)` on its own would render "[object Object]" for the
- *  `Error` cases and nothing readable for the string ones. */
-function message(e: unknown): string {
-  if (typeof e === "string") return e;
-  if (e instanceof Error) return e.message;
-  return String(e);
+/** The change that runs, by the control that started it. */
+type Change = "switch" | "save" | "remove";
+
+const openSettings = () =>
+  createSyncSettingsStore(createFileKeyValueStore(SYNC_STORE_PATH, tauriStoreFileIo));
+
+/** Shown beside that control until the running sync pass has ended. */
+function WaitNote() {
+  return (
+    <span role="status" className="text-muted-foreground text-[10.5px] leading-relaxed">
+      Waiting for the running sync to finish. This can take 30 seconds or longer if the server does
+      not answer. Keep this window open until the change is saved.
+    </span>
+  );
 }
 
 function when(at: number | null): string {
@@ -143,20 +157,29 @@ function Field({
   );
 }
 
-export function SyncSection() {
+/**
+ * `keep` asks the window not to unmount this tab. It is set while a change waits
+ * or runs, because a new mount would read the old values and could save them over
+ * that change. After a failure it stays set until the failure was on screen.
+ */
+export function SyncSection({
+  visible,
+  onKeep,
+}: {
+  visible: boolean;
+  onKeep: (keep: boolean) => void;
+}) {
   // Every method on this wrapper drops its cache before it runs, which is what
   // makes a status `main` wrote visible here and a configuration written here
   // visible there. Nothing in this file has to reach past it to say so.
-  const settings = useMemo(
-    () => createSyncSettingsStore(createFileKeyValueStore(SYNC_STORE_PATH, tauriStoreFileIo)),
-    [],
-  );
+  const settings = useMemo(openSettings, []);
 
   const [config, setConfig] = useState<SyncConfig>(DEFAULT_SYNC_CONFIG);
   const [secrets, setSecrets] = useState<SecretDraft>(EMPTY_SECRETS);
   const [stored, setStored] = useState<SecretPresence>(NO_SECRETS);
   const [status, setStatus] = useState<SyncStatus>(EMPTY_SYNC_STATUS);
-  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState<Change | null>(null);
+  const [waiting, setWaiting] = useState<Change | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   // Raised when the carry toggle goes on to off, and only then: the bodies
@@ -203,69 +226,65 @@ export function SyncSection() {
         webdavPassword: webdavPassword != null,
       });
     })().catch((e: unknown) => {
-      if (alive) setError(message(e));
+      if (alive) setError(reasonOf(e));
     });
     return () => {
       alive = false;
     };
   }, [settings]);
 
+  const keep = running !== null || (error !== null && !visible);
+  useEffect(() => onKeep(keep), [keep, onKeep]);
+
+  // The error is shown beside Save, far below the switch, and the page is often
+  // at the top when this tab is opened again.
+  const errorBox = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (visible && error !== null) errorBox.current?.scrollIntoView({ block: "nearest" });
+  }, [visible, error]);
+
   const refreshStatus = async () => {
     setStatus(await settings.readStatus());
   };
 
   /** Ask `main` to do the thing only `main` may do. Nothing here performs it. */
-  const request = (what: SyncRequest) => {
-    void emit(SYNC_REQUEST_EVENT, what).catch((e: unknown) => setError(message(e)));
+  const request = (what: SyncRequest) =>
+    emit(SYNC_REQUEST_EVENT, what).catch((e: unknown) => setError(reasonOf(e)));
+
+  const io: SyncChangeIo = {
+    started: () => setWaiting(null),
+    openSettings,
+    setLogin: (account, value) => tauriSecretsIo.set(SYNC_KEYRING_SERVICE, account, value),
+    request,
+    disable: () => invoke<void>("sync_disable"),
+    purge: () => invoke<number>("sync_purge_secrets"),
   };
 
-  const onSave = async () => {
-    setBusy(true);
+  /** Run one change of the sync settings with every control disabled. */
+  const change = async (what: Change, work: () => Promise<void>) => {
+    setRunning(what);
+    setWaiting(what);
     setError(null);
     setSaved(false);
     try {
-      // Only what the user actually filled in. A blank field here would write
-      // the empty string, which every presence check in the app reads as a real
-      // secret and nothing ever reads back to notice.
-      if (secrets.passphrase) {
-        await tauriSecretsIo.set(SYNC_KEYRING_SERVICE, SYNC_PASSPHRASE_ACCOUNT, secrets.passphrase);
-      }
-      if (secrets.accessKeyId) {
-        await tauriSecretsIo.set(
-          SYNC_KEYRING_SERVICE,
-          SYNC_ACCESS_KEY_ID_ACCOUNT,
-          secrets.accessKeyId,
-        );
-      }
-      if (secrets.secretAccessKey) {
-        await tauriSecretsIo.set(
-          SYNC_KEYRING_SERVICE,
-          SYNC_SECRET_ACCESS_KEY_ACCOUNT,
-          secrets.secretAccessKey,
-        );
-      }
-      if (secrets.webdavUsername) {
-        await tauriSecretsIo.set(
-          SYNC_KEYRING_SERVICE,
-          SYNC_WEBDAV_USERNAME_ACCOUNT,
-          secrets.webdavUsername,
-        );
-      }
-      if (secrets.webdavPassword) {
-        await tauriSecretsIo.set(
-          SYNC_KEYRING_SERVICE,
-          SYNC_WEBDAV_PASSWORD_ACCOUNT,
-          secrets.webdavPassword,
-        );
-      }
-      // Emptied BEFORE the configuration that renames the remote is stored, or
-      // the pull this Save requests can start on the old map. Compared against
-      // what the FILE says rather than the copy this window loaded, because the
-      // pull running in `main` is the other writer - see `namesTheSameRemote`.
-      if (!namesTheSameRemote(await settings.readConfig(), config)) {
-        await settings.writeEtags({});
-      }
-      await settings.writeConfig(config);
+      await work();
+    } catch (e: unknown) {
+      setError(reasonOf(e));
+    } finally {
+      setRunning(null);
+      setWaiting(null);
+    }
+  };
+
+  const onSave = () =>
+    change("save", async () => {
+      await saveSync(io, config, {
+        [SYNC_PASSPHRASE_ACCOUNT]: secrets.passphrase,
+        [SYNC_ACCESS_KEY_ID_ACCOUNT]: secrets.accessKeyId,
+        [SYNC_SECRET_ACCESS_KEY_ACCOUNT]: secrets.secretAccessKey,
+        [SYNC_WEBDAV_USERNAME_ACCOUNT]: secrets.webdavUsername,
+        [SYNC_WEBDAV_PASSWORD_ACCOUNT]: secrets.webdavPassword,
+      });
       setStored({
         passphrase: stored.passphrase || secrets.passphrase.length > 0,
         accessKeyId: stored.accessKeyId || secrets.accessKeyId.length > 0,
@@ -275,44 +294,23 @@ export function SyncSection() {
       });
       setSecrets(EMPTY_SECRETS);
       setSaved(true);
-      // THE ONLY THING THAT MAKES A NEW CONFIGURATION TAKE EFFECT. Storing it
-      // opens no session: `SyncState` in the Rust process is empty until `main`
-      // configures it, and `main` configures it on the way into a pull.
-      if (config.enabled) request("pull");
-    } catch (e: unknown) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
-  const onToggleEnabled = async (next: boolean) => {
-    const before = config;
-    const updated = { ...config, enabled: next };
-    setConfig(updated);
-    setSaved(false);
+  const onToggleEnabled = (next: boolean) => {
     // Turning it ON waits for Save, because the fields beside it may be
-    // half-typed. Turning it OFF must not wait for anything: off means no
-    // network, and a user who switches it off and closes the window has to get
-    // that, not an unsaved intention.
-    if (next) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await settings.writeConfig(updated);
-      await invoke("sync_disable");
-    } catch (e: unknown) {
-      // THE SWITCH GOES BACK. It was moved optimistically, and if the write or
-      // the close failed then sync is still running - a switch reading off over
-      // a device that is still uploading is a worse failure than the one that
-      // caused it, because the error message is the only thing contradicting it
-      // and the user has no reason to read an error about a setting they can
-      // see took effect.
-      setConfig(before);
-      setError(message(e));
-    } finally {
-      setBusy(false);
+    // half-typed. Turning it OFF must not wait for Save: a user who switches it
+    // off and closes the window has to get that, not an unsaved intention.
+    if (next) {
+      setConfig({ ...config, enabled: true });
+      setSaved(false);
+      return;
     }
+    // The switch moves only after the change. A switch that reads off over a
+    // device that still uploads is worse than one that moves late.
+    void change("switch", async () => {
+      await turnSyncOff(io);
+      setConfig({ ...config, enabled: false });
+    });
   };
 
   const onToggleCarry = (next: boolean) => {
@@ -322,24 +320,7 @@ export function SyncSection() {
     setOfferPurge(!next && config.carrySecrets);
   };
 
-  const onPurge = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      // THE TOGGLE IS SAVED FIRST, because the purge acts on the remote and the
-      // next push acts on the STORED configuration - not on the switch. A user
-      // who purges and then closes this window without pressing Save would
-      // otherwise leave carrying on, and the very next push would put every
-      // body back.
-      await settings.writeConfig(config);
-      setSaved(true);
-      setPurged(await invoke<number>("sync_purge_secrets"));
-    } catch (e: unknown) {
-      setError(message(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const onPurge = () => change("remove", async () => setPurged(await removeSecrets(io)));
 
   const providerLabel = PROVIDERS.find((p) => p.id === config.provider)?.label ?? config.provider;
   // WebDAV differs from S3 in more than a field list: it authenticates with a
@@ -349,7 +330,7 @@ export function SyncSection() {
   const webdav = config.provider === "webdav";
 
   return (
-    <div className="flex flex-col gap-6">
+    <fieldset disabled={running !== null} className="flex min-w-0 flex-col gap-6">
       <SectionHeader
         title="Sync"
         description="Carry hosts, vault identities and port forwards between your devices through storage you own."
@@ -363,11 +344,12 @@ export function SyncSection() {
         >
           <Switch
             checked={config.enabled}
-            disabled={busy}
-            onCheckedChange={(v) => void onToggleEnabled(v)}
+            disabled={running !== null}
+            onCheckedChange={onToggleEnabled}
             aria-label="Enable sync"
           />
         </SettingRow>
+        {waiting === "switch" ? <WaitNote /> : null}
       </div>
 
       <div className="flex flex-col gap-2">
@@ -556,6 +538,7 @@ export function SyncSection() {
             >
               <Switch
                 checked={config.cas}
+                disabled={running !== null}
                 onCheckedChange={(v) => {
                   setConfig({ ...config, cas: v });
                   setSaved(false);
@@ -593,6 +576,7 @@ export function SyncSection() {
         >
           <Switch
             checked={config.carrySecrets}
+            disabled={running !== null}
             onCheckedChange={onToggleCarry}
             aria-label="Carry private key bodies and the SSH assistant provider with its API key"
           />
@@ -626,11 +610,12 @@ export function SyncSection() {
                 // it does on the way into a pull. With sync off there is
                 // nothing open and the command would answer that nothing is
                 // configured, which names none of that.
-                disabled={busy || !config.enabled}
+                disabled={!config.enabled}
                 onClick={() => void onPurge()}
               >
-                Remove from the remote
+                {waiting === "remove" ? "Waiting…" : "Remove from the remote"}
               </Button>
+              {waiting === "remove" ? <WaitNote /> : null}
               {!config.enabled ? (
                 <span className="text-muted-foreground text-[10.5px]">
                   Turn sync on to reach the stored objects.
@@ -650,14 +635,10 @@ export function SyncSection() {
 
       <div className="flex flex-col gap-2">
         <div className="flex items-center gap-2">
-          <Button
-            size="sm"
-            className="h-8 px-3 text-[11px]"
-            disabled={busy}
-            onClick={() => void onSave()}
-          >
-            {busy ? "Saving…" : "Save"}
+          <Button size="sm" className="h-8 px-3 text-[11px]" onClick={() => void onSave()}>
+            {waiting === "save" ? "Waiting…" : running === "save" ? "Saving…" : "Save"}
           </Button>
+          {waiting === "save" ? <WaitNote /> : null}
           {saved ? (
             <span role="status" className="text-muted-foreground text-[10.5px]">
               Saved. A pull has been requested so the new settings take effect.
@@ -666,6 +647,7 @@ export function SyncSection() {
         </div>
         {error ? (
           <div
+            ref={errorBox}
             role="alert"
             className="border-destructive/40 bg-destructive/5 flex flex-col gap-1 rounded-lg border px-3 py-2.5"
           >
@@ -685,7 +667,7 @@ export function SyncSection() {
             size="sm"
             className="h-8 px-2 text-[11px]"
             disabled={!config.enabled}
-            onClick={() => request("pull")}
+            onClick={() => void request("pull")}
           >
             Pull now
           </Button>
@@ -694,7 +676,7 @@ export function SyncSection() {
             size="sm"
             className="h-8 px-2 text-[11px]"
             disabled={!config.enabled}
-            onClick={() => request("push")}
+            onClick={() => void request("push")}
           >
             Push now
           </Button>
@@ -762,9 +744,8 @@ export function SyncSection() {
             role="alert"
             className="border-destructive/40 bg-destructive/5 flex flex-col gap-1 rounded-lg border px-3 py-2.5"
           >
-            <span className="text-destructive text-[11.5px] font-semibold">
-              Error on the last run
-            </span>
+            <span className="text-destructive text-[11.5px] font-semibold">Last error</span>
+            <span className="text-[10.5px] leading-relaxed">{SYNC_RISK}</span>
             {/* In full. A truncated remote error is the one shape that reliably
                 hides the clause naming the bucket or the missing permission. */}
             <span className="font-mono text-[10.5px] leading-relaxed break-words whitespace-pre-wrap">
@@ -773,6 +754,6 @@ export function SyncSection() {
           </div>
         ) : null}
       </div>
-    </div>
+    </fieldset>
   );
 }

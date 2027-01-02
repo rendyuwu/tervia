@@ -12,6 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { listen } from "@tauri-apps/api/event";
 
+import { toast } from "@/components/ui/toast";
 import { setDirtySink } from "@/lib/dirtySink";
 import { createFileKeyValueStore } from "@/lib/fileKeyValueStore";
 import { IPC_EVENTS } from "@/lib/ipc";
@@ -30,12 +31,14 @@ import {
 } from "@/modules/vault/types";
 
 import { createScheduler } from "./scheduler";
-import { createSyncSettingsStore } from "./store";
+import { syncSlot } from "./slot";
+import { createSyncSettingsStore, type SyncSettingsStore } from "./store";
 import {
   SYNC_ACCESS_KEY_ID_ACCOUNT,
   SYNC_KEYRING_SERVICE,
   SYNC_PASSPHRASE_ACCOUNT,
   SYNC_REQUEST_EVENT,
+  SYNC_RISK,
   SYNC_SECRET_ACCESS_KEY_ACCOUNT,
   SYNC_STORE_PATH,
   SYNC_WEBDAV_PASSWORD_ACCOUNT,
@@ -179,6 +182,22 @@ async function correctKey(key: VaultKey): Promise<void> {
   await vaultStore.upsertKey(key, { privateKey: SECRET_ALREADY_STORED });
 }
 
+/**
+ * The settings file, with configuration and etags read by a store of their own.
+ *
+ * A read can join one that this window already has in flight, and that one can
+ * hold what the file said before a Save.
+ */
+function openSettings(): SyncSettingsStore {
+  const open = () =>
+    createSyncSettingsStore(createFileKeyValueStore(SYNC_STORE_PATH, tauriStoreFileIo));
+  return {
+    ...open(),
+    readConfig: () => open().readConfig(),
+    readEtags: () => open().readEtags(),
+  };
+}
+
 /** The teardown for the scheduler currently running in this webview. */
 let stop: (() => void) | null = null;
 
@@ -202,12 +221,18 @@ export function startSync(): () => void {
   const scheduler = createScheduler({
     label: getCurrentWebviewWindow().label,
     commands,
-    settings: createSyncSettingsStore(createFileKeyValueStore(SYNC_STORE_PATH, tauriStoreFileIo)),
+    settings: openSettings(),
     stores: { hosts: hostsStore, vault: vaultStore, forwards: forwardsStore },
     // The runtime half of a landed delete. Imported here, where a Tauri surface
     // already is, and injected - see `SchedulerIo.releaseRule`.
     releaseRule,
     openSession,
+    slot: syncSlot,
+    onFailed: () =>
+      toast(`Sync failed. ${SYNC_RISK} Details are in Settings, Sync.`, {
+        variant: "error",
+        durationMs: 12_000,
+      }),
     // The three halves of carrying a private key body that need a Tauri
     // surface, injected for the same reason.
     readKeySecrets,
@@ -234,6 +259,7 @@ export function startSync(): () => void {
     // `sync_configure` per settings action, which is exactly when one is wanted.
     requestRevision++;
     openedWith = null;
+    if (e.payload === "reset") return;
     if (e.payload === "push") void scheduler.pushNow();
     else void scheduler.pullNow();
   }).catch(() => () => {});
