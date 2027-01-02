@@ -13,7 +13,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { forgetKeyNote, forgetKeyRowLabel } from "./credentialChoice";
-import { Field, ToggleButton } from "./FormControls";
+import { Field, InlineEditorError, ToggleButton } from "./FormControls";
 import type { SshCredentialDraft } from "./types";
 
 // The SSH credential region, lifted out of `SshConnectionDialog` as it stood.
@@ -517,7 +517,7 @@ export function SshCredentialSection({
                 dialog's bottom `error` line and must not move there - that
                 line carries store refusals and keychain errors, which are
                 about the form rather than about this one input. */}
-            {keyRefusal ? <p className="text-destructive text-[10.5px]">{keyRefusal}</p> : null}
+            {keyRefusal ? <InlineEditorError notice={keyRefusal} /> : null}
           </Field>
           <Field label="Key passphrase (optional)">
             <Input

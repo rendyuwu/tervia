@@ -57,7 +57,7 @@ import {
   identityIdFromChoice,
   type CredentialChange,
 } from "./editor/credentialChoice";
-import { Field, ToggleButton } from "./editor/FormControls";
+import { EditorErrorLine, Field, ToggleButton, useEditorError } from "./editor/FormControls";
 import {
   RdpCredentialSection,
   rdpCredentialForTest,
@@ -421,7 +421,7 @@ export function HostEditorDialog({
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { error, setError, setValidation, clearValidation } = useEditorError();
   /**
    * The ONE refusal `save` produces about the private key body, kept apart from
    * `error` above so it can render inside the key field rather than in the
@@ -896,6 +896,11 @@ export function HostEditorDialog({
   // edit-mode choice, with no mode test of their own.
   const credentialChange = credentialChangeFor(existing, choice);
 
+  const patchShared = (patch: Partial<SharedDraft>) => {
+    clearValidation();
+    setShared((d) => ({ ...d, ...patch }));
+  };
+
   /**
    * Every write from a credential section arrives as a patch, and the keys it
    * carries are what mark a secret field as touched.
@@ -917,6 +922,7 @@ export function HostEditorDialog({
    * the keychain read has not reached yet.
    */
   const patchSshCred = (patch: Partial<SshCredentialDraft>) => {
+    clearValidation();
     // An inline account the user is actively typing must not be clobbered
     // by a later group pick - see `credentialTouched`'s own doc.
     credentialTouched.current = true;
@@ -1029,7 +1035,7 @@ export function HostEditorDialog({
     }
     const invalid = validate();
     if (invalid) {
-      setError(invalid);
+      setValidation(invalid);
       return;
     }
     setError(null);
@@ -1121,7 +1127,7 @@ export function HostEditorDialog({
       });
       if (!credential) {
         setTest({ kind: "idle" });
-        setError("Enter a password to test this connection");
+        setValidation("Enter a password to test this connection");
         return;
       }
       const result = await runRdpProbe({
@@ -1159,7 +1165,7 @@ export function HostEditorDialog({
     setKeyRefusal(null);
     const invalid = validate();
     if (invalid) {
-      setError(invalid);
+      setValidation(invalid);
       return;
     }
     const port = Number.parseInt(shared.port, 10);
@@ -1799,7 +1805,7 @@ export function HostEditorDialog({
                 <Field label="Name">
                   <Input
                     value={shared.name}
-                    onChange={(e) => setShared({ ...shared, name: e.target.value })}
+                    onChange={(e) => patchShared({ name: e.target.value })}
                     placeholder={protocol === "ssh" ? "prod-bastion" : "win-build-01"}
                     spellCheck={false}
                     className="h-8 text-[12px]"
@@ -1810,7 +1816,7 @@ export function HostEditorDialog({
                   <Field label="Host">
                     <Input
                       value={shared.host}
-                      onChange={(e) => setShared({ ...shared, host: e.target.value })}
+                      onChange={(e) => patchShared({ host: e.target.value })}
                       placeholder={
                         protocol === "ssh"
                           ? "example.com or 192.168.1.10"
@@ -1825,7 +1831,7 @@ export function HostEditorDialog({
                       value={shared.port}
                       onChange={(e) => {
                         setPortTouched(true);
-                        setShared({ ...shared, port: e.target.value });
+                        patchShared({ port: e.target.value });
                       }}
                       inputMode="numeric"
                       className="h-8 font-mono text-[12px]"
@@ -1845,6 +1851,7 @@ export function HostEditorDialog({
                     value={choice}
                     onChange={(next) => {
                       credentialTouched.current = true;
+                      clearValidation();
                       setChoice(next);
                     }}
                     searchPlaceholder="Search identities…"
@@ -1897,6 +1904,7 @@ export function HostEditorDialog({
                       // Same reasoning as `patchSshCred`: a typed RDP account
                       // must not be clobbered by a later group pick.
                       credentialTouched.current = true;
+                      clearValidation();
                       setRdpCred((d) => ({ ...d, ...patch }));
                     }}
                     hasStoredPassword={hasStoredRdpPassword}
@@ -1907,7 +1915,10 @@ export function HostEditorDialog({
                   <SshOptions
                     hosts={sshHosts}
                     proxyJumpId={proxyJumpId}
-                    onChange={setProxyJumpId}
+                    onChange={(value) => {
+                      clearValidation();
+                      setProxyJumpId(value);
+                    }}
                   />
                 ) : (
                   <RdpOptions
@@ -1916,10 +1927,22 @@ export function HostEditorDialog({
                     tunnelSshHostId={tunnelSshHostId}
                     clipboardMode={clipboardMode}
                     securityMode={securityMode}
-                    onPresetChange={setPresetId}
-                    onTunnelChange={setTunnelSshHostId}
-                    onClipboardChange={setClipboardMode}
-                    onSecurityChange={setSecurityMode}
+                    onPresetChange={(value) => {
+                      clearValidation();
+                      setPresetId(value);
+                    }}
+                    onTunnelChange={(value) => {
+                      clearValidation();
+                      setTunnelSshHostId(value);
+                    }}
+                    onClipboardChange={(value) => {
+                      clearValidation();
+                      setClipboardMode(value);
+                    }}
+                    onSecurityChange={(value) => {
+                      clearValidation();
+                      setSecurityMode(value);
+                    }}
                   />
                 )}
 
@@ -1928,7 +1951,7 @@ export function HostEditorDialog({
                     options={groupOptions}
                     value={shared.groupId}
                     onChange={(groupId) => {
-                      setShared({ ...shared, groupId });
+                      patchShared({ groupId });
                       // Re-seeds the still-untouched picker for the newly
                       // picked group's own default - never in edit mode,
                       // where `boundIdentity` does not read `choice` at all.
@@ -1948,7 +1971,7 @@ export function HostEditorDialog({
                 <Field label="Description (optional)">
                   <Textarea
                     value={shared.description}
-                    onChange={(e) => setShared({ ...shared, description: e.target.value })}
+                    onChange={(e) => patchShared({ description: e.target.value })}
                     placeholder="What this machine is for"
                     spellCheck={false}
                     className="h-16 text-[12px]"
@@ -1958,7 +1981,7 @@ export function HostEditorDialog({
                 <Field label="Tags (optional)">
                   <TagsInput
                     tags={shared.tags}
-                    onChange={(tags) => setShared({ ...shared, tags })}
+                    onChange={(tags) => patchShared({ tags })}
                     suggestions={allTags}
                   />
                 </Field>
@@ -1966,8 +1989,8 @@ export function HostEditorDialog({
                 <HostAppearancePicker
                   icon={shared.icon}
                   color={shared.color}
-                  onIconChange={(icon) => setShared({ ...shared, icon })}
-                  onColorChange={(color) => setShared({ ...shared, color })}
+                  onIconChange={(icon) => patchShared({ icon })}
+                  onColorChange={(color) => patchShared({ color })}
                 />
 
                 {mode === "edit" ? (
@@ -1999,8 +2022,6 @@ export function HostEditorDialog({
               </>
             ) : null}
 
-            {error ? <p className="text-destructive text-[11px]">{error}</p> : null}
-
             {test.kind === "running" ? (
               <p className="text-muted-foreground text-[11px]">Testing connection…</p>
             ) : test.kind === "ok" ? (
@@ -2009,6 +2030,8 @@ export function HostEditorDialog({
               <p className="text-destructive text-[11px]">Test failed: {test.message}</p>
             ) : null}
           </div>
+
+          <EditorErrorLine error={error} />
 
           {/* Override DialogFooter's flex-col-reverse so Cancel stays on the left at
             any viewport width. */}
