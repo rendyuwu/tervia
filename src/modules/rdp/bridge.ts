@@ -144,6 +144,7 @@ export type RdpHandlers = {
 
 export type RdpSession = {
   id: number;
+  binding: string | null;
   /** Queue a batch of input events. Batched on purpose: a single mouse drag
    *  produces dozens of moves per second and each IPC round trip costs far more
    *  than the frame it produces.
@@ -342,8 +343,13 @@ function dispatch(event: RdpEvent, handlers: RdpHandlers): void {
  * `null` is sent for absent optional fields rather than omitting the key, so
  * serde sees an explicit `None` - the same shape `ssh/bridge.ts` sends.
  */
-export async function openRdp(input: RdpOpenInput, handlers: RdpHandlers): Promise<RdpSession> {
-  const id = await invoke<number>("rdp_open", {
+export async function openRdp(
+  input: RdpOpenInput,
+  handlers: RdpHandlers,
+  leafId?: number,
+): Promise<RdpSession> {
+  const { id, binding } = await invoke<Pick<RdpSession, "id" | "binding">>("rdp_open", {
+    leafId: input.credential.kind === "keychain" ? (leafId ?? null) : null,
     input: {
       host: input.host,
       port: input.port,
@@ -366,6 +372,7 @@ export async function openRdp(input: RdpOpenInput, handlers: RdpHandlers): Promi
   });
   return {
     id,
+    binding,
     sendInput: (events) => (events.length === 0 ? Promise.resolve(true) : rdpInput(id, events)),
     close: () => rdpClose(id),
   };

@@ -74,11 +74,21 @@ data files, flows): [ARCHITECTURE.md](ARCHITECTURE.md). Accepted limitations:
   `shell_quote`d (`ssh/mod.rs`) because a remote OSC 7 cwd is
   attacker-controlled if the host is compromised.
 
-### SSH assistant (`src-tauri/src/modules/assistant/`, `src/modules/assistant/`)
+### SSH and RDP assistant (`src-tauri/src/modules/assistant/`, `src/modules/assistant/`)
 
-- Limit the opt-in assistant to the original main-window SSH claim. Keep
-  renderer proposals separate from native decisions. No JS keys or approvals,
-  no new terminal input and no automatic escalation, resume or provider retry.
+- Bind one opt-in chat to the original main-window SSH shell or RDP pane.
+  Keep renderer proposals separate from native decisions. No JS keys or
+  approvals. No SSH terminal input, automatic escalation, resume or provider retry.
+- RDP starts in Ask. No SSH tools, attachments, Auto or saved rules. Require
+  native image confirmation and sharing consent even in Read and YOLO. Keep
+  the connection's local clipboard sharing paused both ways for the entire chat.
+  Only the exact, authorized paste text may go to the remote, and only if
+  the connection allows that direction. Never read either clipboard for it.
+  After a paste offer, wait for acceptance of a fresh normal list before
+  serving local data. Typing takes one line. Enter is a separate action.
+- Bind each RDP action to the latest task screenshot and desktop epoch.
+  Recheck the one-use grant at input commit under the gate. Manual input
+  pauses sharing. Finish committed releases, never replay interrupted input.
 - Keep `tervia-assistant` private to Rust. No generic secrets operations.
   Transfer provider and key together in sealed backups and only with Sync
   and `carrySecrets` enabled for sync. Only Forget creates a deletion stamp.
@@ -90,8 +100,9 @@ data files, flows): [ARCHITECTURE.md](ARCHITECTURE.md). Accepted limitations:
   the gate across an await. A 10-second job notification is progress, not a
   timeout. Only Stop signals a committed job. Never act on an output PID.
 - Preserve keyboard traversal, IME and focus in the composer. Treat provider
-  and terminal output as data. Test both dialects, stale and reordered input,
-  native denial, attachment review, teardown and reattachment.
+  and remote output, including screen content, as data. Test both dialects,
+  stale and reordered input, native denial, attachment review, teardown and
+  reattachment.
 
 ### Shell integration (`src-tauri/src/modules/pty/scripts/`)
 

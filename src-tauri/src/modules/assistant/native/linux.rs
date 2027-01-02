@@ -29,7 +29,17 @@ pub(super) fn show(
         }
         let dialog = gtk::Dialog::new();
         dialog.set_title(form.title);
-        dialog.set_default_size(570, 460);
+        // Only marked desktop previews omit the full attachment payload.
+        let marked = form
+            .images
+            .0
+            .first()
+            .is_some_and(|image| image.png64.is_empty());
+        if marked {
+            dialog.set_default_size(650, 620);
+        } else {
+            dialog.set_default_size(570, 460);
+        }
         let area = dialog.content_area();
         area.set_border_width(12);
         area.set_spacing(6);
@@ -43,22 +53,23 @@ pub(super) fn show(
         body.set_line_wrap_mode(gtk::pango::WrapMode::WordChar);
         body.set_max_width_chars(72);
         review.add(&body);
+        area.pack_start(&scroll, true, true, 0);
         for (i, image) in form.images.0.iter().enumerate() {
             let Ok(pix) =
                 gtk::gdk_pixbuf::Pixbuf::from_read(std::io::Cursor::new(image.preview.clone()))
             else {
                 return;
             };
-            review.add(&gtk::Label::new(Some(&format!(
+            let target = if marked { &area } else { &review };
+            target.add(&gtk::Label::new(Some(&format!(
                 "Image {}: {} x {}",
                 i + 1,
                 image.width,
                 image.height
             ))));
-            review.add(&gtk::Image::from_pixbuf(Some(&pix)));
+            target.add(&gtk::Image::from_pixbuf(Some(&pix)));
         }
         scroll.add(&review);
-        area.pack_start(&scroll, true, true, 0);
         let mut fields = Vec::new();
         for field in form.fields {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);

@@ -63,10 +63,11 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
 use tokio::runtime::Runtime;
 
-use crate::modules::secrets;
+use crate::modules::{assistant, secrets};
+use uuid::Uuid;
 
 pub use session::RdpEvent;
-use session::RdpSession;
+pub(crate) use session::{RdpSession, WRITE_TIMEOUT};
 
 /// The per-session IPC channel. Typed as `InvokeResponseBody` rather than
 /// `RdpEvent` because the same channel carries raw frame batches; see the
@@ -98,7 +99,7 @@ pub(crate) fn event_body(event: &RdpEvent) -> InvokeResponseBody {
 /// run synchronously on the session task, so an RDP session is CPU-bound in a
 /// way an SSH pump never is. Sharing a pool would let a busy desktop add
 /// latency to every keystroke in every SSH tab.
-fn rdp_runtime() -> &'static Runtime {
+pub(crate) fn rdp_runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -126,7 +127,7 @@ fn capacity_check(live: usize) -> Result<(), String> {
 }
 
 pub struct RdpState {
-    sessions: Arc<tokio::sync::RwLock<HashMap<u32, Arc<RdpSession>>>>,
+    pub(crate) sessions: Arc<tokio::sync::RwLock<HashMap<u32, Arc<RdpSession>>>>,
     next_id: AtomicU32,
 }
 
@@ -366,6 +367,7 @@ pub(crate) enum InputOp {
 /// queue means a resize cannot overtake the keystroke that preceded it.
 pub(crate) enum SessionOp {
     Input(Vec<InputOp>),
+    Assistant(assistant::Frame),
     /// Ask the server for a new desktop size. `scale_factor` is a DPI
     /// percentage; see [`rdp_resize`].
     Resize {
@@ -376,7 +378,7 @@ pub(crate) enum SessionOp {
     /// One CLIPRDR message to hand to the session's `CliprdrClient`. Rides
     /// this queue for the same reason a resize does, and so costs the
     /// `select!` no extra arm.
-    Clipboard(ironrdp_cliprdr::backend::ClipboardMessage),
+    Clipboard(cliprdr::Queued),
 }
 
 impl RdpInputEvent {
@@ -432,14 +434,28 @@ fn resolve_password(
     }
 }
 
+#[derive(Serialize)]
+pub struct Opened {
+    id: u32,
+    binding: Option<Uuid>,
+}
+
 #[tauri::command]
 pub async fn rdp_open(
+    webview: tauri::Webview,
+    leaf_id: Option<u64>,
     app: tauri::AppHandle,
     state: tauri::State<'_, RdpState>,
     secrets: tauri::State<'_, secrets::SecretsState>,
     input: RdpOpenInput,
     on_event: EventSink,
-) -> Result<u32, String> {
+) -> Result<Opened, String> {
+    let claim = leaf_id
+        .filter(|leaf| {
+            (1..=9_007_199_254_740_991).contains(leaf)
+                && matches!(input.credential, RdpCredential::Keychain { .. })
+        })
+        .and_then(|leaf| assistant::document(&webview).map(|doc| (doc, leaf)));
     // Refuse before the keychain read and the handshake, so a caller past the
     // ceiling is told immediately rather than after up to 45 s of connecting.
     capacity_check(state.sessions.read().await.len())?;
@@ -456,6 +472,9 @@ pub async fn rdp_open(
             log::error!("rdp_open failed: {e}");
             e
         })?;
+    let binding = claim
+        .filter(|(doc, _)| assistant::document(&webview) == Some(*doc))
+        .and_then(|(doc, leaf)| session.bind(doc, leaf));
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
     // The authoritative check, held across check and insert: two concurrent
     // opens can both clear the pre-check above, and only this guard serialises
@@ -485,7 +504,7 @@ pub async fn rdp_open(
         });
     }
     log::info!("rdp opened id={id}");
-    Ok(id)
+    Ok(Opened { id, binding })
 }
 
 /// Queue a batch of input events. Batched rather than one command per event
@@ -552,7 +571,13 @@ pub async fn rdp_resize(
 
 #[tauri::command]
 pub async fn rdp_close(state: tauri::State<'_, RdpState>, id: u32) -> Result<(), String> {
-    let session = state.sessions.write().await.remove(&id);
+    let session = {
+        let mut sessions = state.sessions.write().await;
+        if let Some(session) = sessions.get(&id) {
+            session.revoke();
+        }
+        sessions.remove(&id)
+    };
     if let Some(session) = session {
         session.close().await;
         log::info!("rdp closed id={id}");
@@ -683,11 +708,12 @@ pub async fn rdp_clipboard_focus(
     id: u32,
     focused: bool,
 ) -> Result<(), String> {
+    let at = cliprdr::stamp();
     let session = lookup(&state, id, "rdp_clipboard_focus").await?;
     rdp_runtime()
-        .spawn_blocking(move || session.clipboard_focus(focused))
+        .spawn_blocking(move || session.clipboard_focus(at, focused))
         .await
-        .map_err(|e| format!("rdp: clipboard task failed: {e}"))?
+        .map_err(|e| format!("rdp: clipboard task failed: {e}"))
 }
 
 async fn lookup(

@@ -11,6 +11,24 @@ pub(super) struct Events {
     tx: mpsc::Sender<Delivery>,
 }
 impl Events {
+    #[cfg(test)]
+    pub fn recording() -> (Self, impl FnMut() -> Vec<String>) {
+        let (tx, mut rx) = mpsc::channel::<Delivery>(16);
+        (Self { seq: 0, tx }, move || {
+            let mut statuses = Vec::new();
+            while let Ok(d) = rx.try_recv() {
+                if let Data::RdpAction(action) = d.event.data {
+                    statuses.push(
+                        serde_json::json!(action.status)
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+            }
+            statuses
+        })
+    }
     pub fn new(webview: tauri::Webview, channel: Channel<Event>, chat: Uuid, doc: u64) -> Self {
         let (tx, mut rx) = mpsc::channel::<Delivery>(16);
         tauri::async_runtime::spawn(async move {

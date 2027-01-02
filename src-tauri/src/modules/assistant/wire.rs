@@ -50,20 +50,32 @@ pub(super) struct Configure {
     pub action: ConfigureAction,
     pub provider: Option<Provider>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Binding {
-    pub session_id: u32,
-    pub shell_id: u32,
-    pub leaf_id: u64,
-    pub binding: Uuid,
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Desktop {
+    Rdp,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(untagged, deny_unknown_fields, rename_all_fields = "camelCase")]
+pub(super) enum Binding {
+    Ssh {
+        session_id: u32,
+        shell_id: u32,
+        leaf_id: u64,
+        binding: Uuid,
+    },
+    Rdp {
+        kind: Desktop,
+        session_id: u32,
+        leaf_id: u64,
+        binding: Uuid,
+    },
 }
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Open {
-    pub session_id: u32,
-    pub shell_id: u32,
-    pub leaf_id: u64,
-    pub binding: Uuid,
+    #[serde(flatten)]
+    pub binding: Binding,
     pub generation: Uuid,
 }
 #[derive(Deserialize)]
@@ -105,13 +117,15 @@ macro_rules! scoped {
         pub(super) struct $name {pub chat_id:Uuid,pub revision:u64,$(pub $key:$ty),*}
     }
 }
-scoped!(ViewInput {
-    session_id: u32,
-    shell_id: u32,
-    leaf_id: u64,
-    binding: Uuid,
-    action: ViewAction
-});
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ViewInput {
+    #[serde(flatten)]
+    pub binding: Binding,
+    pub chat_id: Uuid,
+    pub revision: u64,
+    pub action: ViewAction,
+}
 scoped!(ModeInput { mode: Mode });
 scoped!(RulesInput{rules:Vec<Rule>});
 scoped!(ImagesInput {
@@ -130,6 +144,8 @@ scoped!(JobInput {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Target {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) kind: Option<Desktop>,
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -137,10 +153,42 @@ pub struct Target {
     pub leaf_id: u64,
 }
 impl Target {
+    pub(crate) fn rdp(
+        peer: std::net::SocketAddr,
+        user: String,
+        fingerprint: String,
+        leaf_id: u64,
+    ) -> Self {
+        Self {
+            kind: Some(Desktop::Rdp),
+            host: peer.ip().to_string(),
+            port: peer.port(),
+            user,
+            fingerprint,
+            leaf_id,
+        }
+    }
     pub fn challenge(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
     }
     pub fn label(&self) -> String {
+        if self.kind.is_some() {
+            let note = if self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+            {
+                " (loopback, possibly an SSH tunnel)"
+            } else {
+                ""
+            };
+            return format!(
+                "RDP desktop: {}{note}\nCertificate fingerprint: {}\nPane: {}",
+                self.challenge(),
+                self.fingerprint,
+                self.leaf_id
+            );
+        }
         format!(
             "{}\nFingerprint: {}\nTerminal: {}",
             self.challenge(),
@@ -208,9 +256,27 @@ pub(super) struct Task {
     pub usage: Option<Usage>,
     pub omitted: u64,
 }
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum ActionStatus {
+    Captured,
+    Committed,
+    Sent,
+    NotSent,
+    Uncertain,
+}
+#[derive(Clone, Serialize)]
+pub(super) struct RdpAction {
+    pub id: Uuid,
+    pub ordinal: u64,
+    pub mode: Mode,
+    pub summary: String,
+    pub status: ActionStatus,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Data {
+    RdpAction(RdpAction),
     State(Chat),
     Text(String),
     Job(Job),

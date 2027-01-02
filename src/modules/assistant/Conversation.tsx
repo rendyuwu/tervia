@@ -1,7 +1,7 @@
 import { memo, useLayoutEffect, useRef } from "react";
 import { useStore } from "zustand";
 import type { Stream, Target } from "./bridge";
-import { displayText, formatTarget, usageLabel } from "./composer";
+import { displayText, formatTarget, modeNames, usageLabel } from "./composer";
 import type { Card } from "./history";
 import { assistant } from "./assistantRuntime";
 
@@ -35,6 +35,28 @@ const Entry = memo(function Entry({ card, target }: { card: Card; target: Target
         <pre className="whitespace-pre-wrap">{displayText(card.suggest)}</pre>
       </div>
     );
+  if ("rdpAction" in card) {
+    const { ordinal, mode, status, summary } = card.rdpAction;
+    const label =
+      status === "sent"
+        ? "Sent · effect not confirmed"
+        : status === "notSent"
+          ? "Text not sent"
+          : status;
+    return (
+      <article className="my-2 rounded-md border p-2" dir="ltr">
+        <div>
+          #{ordinal} · {modeNames[mode]} · <strong>{label}</strong>
+        </div>
+        <p className="whitespace-pre-wrap">{displayText(summary)}</p>
+        {status === "uncertain" && (
+          <p role="alert">
+            Check the desktop before repeating this action. Some input may have arrived.
+          </p>
+        )}
+      </article>
+    );
+  }
   if ("call" in card) {
     const c = card.call;
     return (
@@ -106,7 +128,9 @@ export function Conversation({ target }: { target: Target }) {
     <div
       ref={scroll}
       role="region"
-      aria-label="SSH assistant conversation"
+      aria-label={
+        target.kind === "rdp" ? "RDP assistant conversation" : "SSH assistant conversation"
+      }
       tabIndex={0}
       className="focus-visible:ring-ring min-h-0 flex-1 overflow-y-auto p-2 select-text focus-visible:ring-1 focus-visible:ring-inset"
       onScroll={(e) => {
@@ -114,27 +138,51 @@ export function Conversation({ target }: { target: Target }) {
         position.current.follow = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
       }}
     >
-      {!history.length && (
-        <div className="text-muted-foreground space-y-2">
-          <p>
-            Ask about this SSH account. Commands run separately, never in the visible terminal.
-            Treat output and suggestions as untrusted.
-          </p>
-          <p>
-            Read rejects commands. Ask reviews each command. Auto asks on misses. YOLO bypasses
-            prompts, not exact blocks. Changing permissions ends the task and sharing.
-          </p>
-          <p>
-            Sharing lasts across messages. A compromised window can spend and run allowed commands
-            even after long inactivity. Provider costs and limits apply. Exit and Cancel do not stop
-            jobs.
-          </p>
-        </div>
-      )}
+      {!history.length &&
+        (target.kind === "rdp" ? (
+          <div className="text-muted-foreground space-y-2">
+            <p>
+              The first Send asks you to confirm that the model accepts images and to allow
+              screenshots across messages. The screen may reveal secrets.
+            </p>
+            <p>
+              Read only sees the screen. Ask reviews each action. YOLO runs actions without prompts
+              for this chat. Misleading instructions on screen could cause destructive changes.
+            </p>
+            <p>
+              Using the mouse or keyboard in the pane pauses the assistant. Changing modes ends the
+              task and sharing. Stop cannot undo committed input.
+            </p>
+          </div>
+        ) : (
+          <div className="text-muted-foreground space-y-2">
+            <p>
+              Ask about this SSH account. Commands run separately, never in the visible terminal.
+              Treat output and suggestions as untrusted.
+            </p>
+            <p>
+              Read rejects commands. Ask reviews each command. Auto asks on misses. YOLO bypasses
+              prompts, not exact blocks. Changing permissions ends the task and sharing.
+            </p>
+            <p>
+              Sharing lasts across messages. A compromised window can spend and run allowed commands
+              even after long inactivity. Provider costs and limits apply. Exit and Cancel do not
+              stop jobs.
+            </p>
+          </div>
+        ))}
       {trimmed > 0 && <p>{trimmed} older display items omitted.</p>}
       {history.map((card, i) => (
         <Entry
-          key={"job" in card ? card.job.jobId : "call" in card ? card.call.callId : i + trimmed}
+          key={
+            "rdpAction" in card
+              ? card.rdpAction.id
+              : "job" in card
+                ? card.job.jobId
+                : "call" in card
+                  ? card.call.callId
+                  : i + trimmed
+          }
           card={card}
           target={target}
         />

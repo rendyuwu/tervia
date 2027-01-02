@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mockIPC, clearMocks } from "@tauri-apps/api/mocks";
 import { bridge } from "@/modules/assistant/bridge";
+import { openRdp, type RdpOpenInput } from "@/modules/rdp/bridge";
 import { createCaretArbiter, type CaretNode } from "@/lib/paneCaret";
 import { yieldsToRawKeyboard } from "@/modules/shortcuts/lib/keyboardOwner";
 
@@ -164,6 +165,28 @@ assert.deepEqual(
 );
 assert.deepEqual(commands[8].input, { ...scope, action: { drop: { offer: "b" } } });
 assert.deepEqual(commands[11].input, { chatId: "test" });
+const input: RdpOpenInput = {
+  host: "test.invalid",
+  port: 3389,
+  username: "test",
+  width: 800,
+  height: 600,
+  credential: { kind: "keychain", service: "test", account: "test" },
+};
+const leaves: unknown[] = [];
+mockIPC((cmd, args) => {
+  assert.equal(cmd, "rdp_open");
+  assert.ok(args && "input" in args);
+  assert.ok(!Object.hasOwn(args.input as object, "leafId"));
+  leaves.push(args.leafId);
+  return { id: 9, binding: args.leafId === 7 ? "desk" : null };
+});
+const pane = await openRdp(input, {}, 7);
+assert.equal(pane.id, 9);
+assert.equal(pane.binding, "desk");
+assert.equal((await openRdp(input, {})).binding, null);
+await openRdp({ ...input, credential: { kind: "inline", password: "" } }, {}, 7);
+assert.deepEqual(leaves, [7, null, null], "no binding for probes or inline credentials");
 clearMocks();
 console.log(
   "Assistant: shortcut and caret isolation, image admission, rule slots, usage and provider identity passed",

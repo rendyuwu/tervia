@@ -117,7 +117,7 @@ fn review_failed(app: &AppHandle) -> Error {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     app.dialog()
         .message("The native review could not be displayed. No approval was granted.")
-        .title("SSH assistant")
+        .title("Assistant")
         .kind(MessageDialogKind::Error)
         .show(|_| {});
     Error::Cancelled
@@ -292,7 +292,7 @@ pub(super) async fn configure(
     let mut page: Option<provider::Page> = None;
     let mut notice = String::new();
     loop {
-        let mut form=Form::new("SSH assistant setup",format!("{notice}\nAPI root including version, e.g. https://example.invalid/v1. List models and More send a GET to this destination with the chosen dialect and credential, not chat or SSH data. Leave the masked key blank to keep the current key only for the same root, dialect and auth. Clipboard history may retain pasted keys. Keyless HTTP requires a literal loopback address. Model IDs are case-sensitive. Effort support is unverified unless reported. Higher effort may increase latency and cost. Changing endpoint or model resets effort. Encrypted backups include the provider and key. Sync carries both when private key and provider transfer is on. {}", if cfg!(target_os="linux"){"Linux saves the key in the user-only secrets file, not encrypted."}else{""}),"Save");
+        let mut form=Form::new("Assistant setup",format!("{notice}\nAPI root including version, e.g. https://example.invalid/v1. List models and More send a GET to this destination with the chosen dialect and credential, not chat or SSH data. Leave the masked key blank to keep the current key only for the same root, dialect and auth. Clipboard history may retain pasted keys. Keyless HTTP requires a literal loopback address. Model IDs are case-sensitive. Effort support is unverified unless reported. Higher effort may increase latency and cost. Changing endpoint or model resets effort. Encrypted backups include the provider and key. Sync carries both when private key and provider transfer is on. {}", if cfg!(target_os="linux"){"Linux saves the key in the user-only secrets file, not encrypted."}else{""}),"Save");
         form.configure = true;
         form.more = page.as_ref().is_some_and(|p| p.next.is_some());
         let mut model = Field::text("Model (select or type)", &fields[3]);
@@ -383,6 +383,26 @@ pub(super) async fn configure(
                 };
                 if !valid(&GATE.lock_or_recover()) {
                     return Err(Error::Stale);
+                }
+                if let Ok(list) = &response {
+                    // Keep negative declarations across pages and cancelled setup, never the catalog.
+                    let key = p.provider.model_key();
+                    let rejected = list
+                        .models
+                        .iter()
+                        .filter(|m| m.rejects_images())
+                        .map(|m| key(&m.id))
+                        .collect::<Vec<_>>();
+                    let mut g = GATE.lock_or_recover();
+                    if !valid(&g) {
+                        return Err(Error::Stale);
+                    }
+                    for key in rejected {
+                        if g.text_only.len() >= super::MAX_IMAGE_VETOES {
+                            break;
+                        }
+                        g.text_only.insert(key);
+                    }
                 }
                 notice = match &response {
                     Ok(_) => {

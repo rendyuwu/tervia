@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Monitor, MonitorOff, Unplug } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { assistant } from "@/modules/assistant/assistantRuntime";
 import { cn } from "@/lib/utils";
 import { paneCaret } from "@/lib/paneCaret";
 import { useHostKeyPrompt } from "@/modules/ssh/hostKeyPrompt";
@@ -109,6 +112,12 @@ const FIT_RESIZE_DEBOUNCE_MS = 250;
  *  100..=500 range outside which the spec says the server ignores it. */
 function scalePercent(dpr: number): number {
   return Math.min(500, Math.max(100, Math.round(dpr * 100)));
+}
+
+export function closeRdpPane(session: Pick<RdpSession, "close"> | null, releaseDial: () => void) {
+  // The last tunnel claim carries any button-up or key-up still being written.
+  if (session) void session.close().then(releaseDial, releaseDial);
+  else releaseDial();
 }
 
 export function RdpPane({ leafId, connectionId, visible, focused = true }: Props) {
@@ -413,6 +422,8 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
 
   const queueInput = useCallback(
     (event: RdpInputEvent) => {
+      const session = sessionRef.current;
+      if (session) assistant.manualInput(leafId, session.id, event.kind);
       const pending = pendingRef.current;
       // Collapse consecutive moves. A drag produces one per pointer event and
       // an absolute position supersedes the one before it, so only the last in
@@ -427,7 +438,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
       }
       if (flushHandle.current === null) flushHandle.current = requestAnimationFrame(flushInput);
     },
-    [flushInput],
+    [flushInput, leafId],
   );
 
   /** Send immediately instead of on the next frame. For `releaseAll`, which
@@ -498,11 +509,18 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
   // CLIPRDR. `sessionRef.current` is null until `openRdp` resolves, which
   // costs nothing - the initial advertise comes from the backend's own
   // `on_request_format_list` during channel initialization.
+  // Check only on real focus edges. Ending a chat must not replay a suppressed transfer.
+  const clipboardFocus = useCallback(
+    (on: boolean) => {
+      const id = sessionRef.current?.id;
+      if (id === undefined || assistant.holdsClipboard(leafId, id)) return;
+      void rdpClipboardFocus(id, on).catch(() => {});
+    },
+    [leafId],
+  );
   useEffect(() => {
-    const id = sessionRef.current?.id;
-    if (id === undefined) return;
-    void rdpClipboardFocus(id, visible && focused).catch(() => {});
-  }, [visible, focused]);
+    clipboardFocus(visible && focused);
+  }, [visible, focused, clipboardFocus]);
 
   // The window-level half: alt-tabbing away and back never changes `focused`.
   //
@@ -515,10 +533,8 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
   // reintroduce the need for one.
   useEffect(() => {
     const sync = (on: boolean) => () => {
-      const id = sessionRef.current?.id;
-      if (id === undefined) return;
       if (!liveFocus.current.visible || !liveFocus.current.focused) return;
-      void rdpClipboardFocus(id, on).catch(() => {});
+      clipboardFocus(on);
     };
     const onFocus = sync(true);
     const onBlur = sync(false);
@@ -528,7 +544,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("blur", onBlur);
     };
-  }, []);
+  }, [clipboardFocus]);
 
   // Claimed, not taken. This effect can run INSIDE the mousedown that
   // switched the tab (Radix `Tabs` changes value on mousedown and React 19
@@ -597,6 +613,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
 
   useEffect(() => {
     let alive = true;
+    const claim = getCurrentWindow().label === "main" ? assistant.rdpAttempt(leafId) : null;
     let session: RdpSession | null = null;
     let promptId: string | null = null;
     /**
@@ -669,16 +686,6 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         });
         return;
       }
-      fitRef.current = row.sizeMode === "fit";
-      const dpr = window.devicePixelRatio || 1;
-      const rect = hostRef.current?.getBoundingClientRect();
-      // Opening AT the pane size means the first frame is already correct and
-      // costs no reactivation round trip. `null` on an unmeasurable pane - a
-      // restored workspace whose tab is not the active one - falls back to the
-      // row's saved size, which is exactly what `desktopWidth`/`desktopHeight`
-      // are for in fit mode.
-      const openSize = fitRef.current && rect ? fitDesktopSize(rect.width, rect.height, dpr) : null;
-      lastFitRef.current = openSize;
       try {
         if (row.tunnel) setStatus({ kind: "connecting", viaTunnel: true });
         // The tunnel first, and it can block for a long time: dialling the
@@ -693,21 +700,36 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
           return;
         }
         dial = target;
+        fitRef.current = row.sizeMode === "fit";
+        // Measure with the real strip in layout, not a guessed height or a second remote resize.
+        if (fitRef.current && claim) {
+          flushSync(claim.reserveFit);
+          if (!alive) return;
+        }
+        const dpr = window.devicePixelRatio || 1;
+        const rect = hostRef.current?.getBoundingClientRect();
+        // Opening AT the pane size means the first frame is already correct and
+        // costs no reactivation round trip. `null` on an unmeasurable pane - a
+        // restored workspace whose tab is not the active one - falls back to the
+        // row's saved size, which is exactly what `desktopWidth`/`desktopHeight`
+        // are for in fit mode.
+        const openSize =
+          fitRef.current && rect ? fitDesktopSize(rect.width, rect.height, dpr) : null;
+        lastFitRef.current = openSize;
+        const input = await rdpOpenInput(
+          row,
+          target,
+          openSize ? { ...openSize, scaleFactor: scalePercent(dpr) } : undefined,
+        );
+        if (!alive) return;
         const opened = await openRdp(
-          // Every field except the address comes from the row, so a tunnelled
-          // connect differs from a direct one in the address and nothing else -
-          // the pinned certificate included, which is what stops an ephemeral
-          // local port from looking like a new machine every time.
-          await rdpOpenInput(
-            row,
-            target,
-            openSize ? { ...openSize, scaleFactor: scalePercent(dpr) } : undefined,
-          ),
+          input,
           {
             onConnected: (width, height, fingerprint) => {
               if (!alive) return;
               resetFramebuffer(width, height);
               setStatus({ kind: "connected" });
+              claim?.connected();
               scheduleComposite();
               void markConnected(row.id, fingerprint).catch(() => {});
             },
@@ -761,6 +783,8 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
             },
             onDisconnected: (reason) => {
               if (!alive) return;
+              alive = false;
+              claim?.dispose();
               sessionRef.current = null;
               // Input for a dead session is meaningless, and leaving it queued
               // would keep `flushInput` rescheduling against a session that is
@@ -779,6 +803,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
               setStatus((prev) => (prev.kind === "connected" ? prev : { kind: "error", message }));
             },
           },
+          claim ? leafId : undefined,
         );
         // Teardown can win the race with the open: closing here is the only
         // thing that stops the session outliving the pane that asked for it.
@@ -788,6 +813,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         }
         session = opened;
         sessionRef.current = opened;
+        claim?.opened(opened, input.clipboard !== "off");
         // A `frameReady` that landed while this was in flight pulled nothing (no
         // session yet) and cannot repeat itself, so pull now.
         scheduleComposite();
@@ -803,6 +829,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         // host key, a target the jump host cannot reach - so the message a user
         // sees for "no route to 3389" is the SSH one that explains it.
         releaseDial();
+        claim?.dispose();
         if (alive)
           setStatus({ kind: "error", message: e instanceof Error ? e.message : String(e) });
       }
@@ -810,6 +837,7 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
 
     return () => {
       alive = false;
+      claim?.dispose();
       sessionRef.current = null;
       pendingRef.current = [];
       // A pending request must not fire against a session that is going away.
@@ -834,13 +862,9 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
       // and this pane was the only thing that would have answered.
       for (const id of sshPromptIds) useHostKeyPrompt.getState().abandon(id);
       sshPromptIds.clear();
-      void session?.close().catch(() => {});
-      // The tunnel outlives nothing: a forward opened for a pane that unmounted
-      // before `rdp_open` returned is released by the `!alive` check above, and
-      // one that got as far as a live session is released here.
-      releaseDial();
+      closeRdpPane(session, releaseDial);
     };
-  }, [connectionId, attempt, resetFramebuffer, scheduleComposite, requestFit]);
+  }, [connectionId, leafId, attempt, resetFramebuffer, scheduleComposite, requestFit]);
 
   const hostLabel = conn ? conn.name.trim() || conn.host : "";
 
@@ -912,15 +936,21 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         queueInput({ kind: "mouseDown", button: e.button });
       }}
       onPointerMove={(e) => {
+        const session = sessionRef.current;
+        if (
+          heldButtons.current.size === 0 &&
+          session &&
+          !assistant.allowHover(leafId, session.id, e.clientX, e.clientY)
+        )
+          return;
         const point = mapPoint(e.clientX, e.clientY);
         if (point) queueInput({ kind: "mouseMove", x: point.x, y: point.y });
       }}
       onPointerUp={(e) => {
-        const point = mapPoint(e.clientX, e.clientY);
-        if (point) queueInput({ kind: "mouseMove", x: point.x, y: point.y });
-        // Only release a button this pane saw pressed, so a release that
-        // arrives after a `releaseAll` does not press-release it again.
+        // A release from a native review or after blur owns neither a move nor a button here.
         if (heldButtons.current.delete(e.button)) {
+          const point = mapPoint(e.clientX, e.clientY);
+          if (point) queueInput({ kind: "mouseMove", x: point.x, y: point.y });
           queueInput({ kind: "mouseUp", button: e.button });
         }
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -931,8 +961,13 @@ export function RdpPane({ leafId, connectionId, visible, focused = true }: Props
         // The pane does not scroll; the remote does.
         e.preventDefault();
         const vertical = wheelRotation(e.deltaY);
-        if (vertical) queueInput({ kind: "wheel", vertical: true, delta: vertical });
         const horizontal = wheelRotation(e.deltaX);
+        if (!vertical && !horizontal) return;
+        // A review can suppress hover, leaving the remote pointer at the agent's last target.
+        const point = mapPoint(e.clientX, e.clientY);
+        if (!point) return;
+        queueInput({ kind: "mouseMove", x: point.x, y: point.y });
+        if (vertical) queueInput({ kind: "wheel", vertical: true, delta: vertical });
         if (horizontal) queueInput({ kind: "wheel", vertical: false, delta: horizontal });
       }}
       // The right button belongs to the remote desktop's context menu, not the

@@ -64,7 +64,7 @@ the same change that lifts it.
   every reference lets go. `src/modules/ssh/tunnel.ts` (`sessionFor`).
   Changes when: a report of an edit not applying.
 
-## SSH assistant
+## SSH and RDP assistant
 
 - **Older clients skip the provider.** Older v3 backup readers import the
   other records but omit the provider on re-export. Older sync clients skip
@@ -72,15 +72,49 @@ the same change that lifts it.
   `src-tauri/src/modules/backup.rs` (`backup_open_payload`),
   `src-tauri/src/modules/sync/engine.rs` (`purge_secrets`). Changes when:
   all readers support the provider slot.
-- **One active chat, POSIX SSH only.** `assistant_open` in
-  `src-tauri/src/modules/assistant/mod.rs` needs a live main-window SSH shell.
-  No local, RDP, SFTP or Windows OpenSSH execution. `run` in
+- **One active chat.** `assistant_open` in
+  `src-tauri/src/modules/assistant/mod.rs` needs a live main-window POSIX SSH
+  shell or RDP pane. No local, SFTP or Windows OpenSSH execution. `run` in
   `src-tauri/src/modules/ssh/jobs.rs` starts each command in a fresh `/bin/sh`
   with an explicit absolute directory or the login default. No interactive
   prompts. A full server channel pool can reject a job. Stop needs signal,
   close and process-group evidence; otherwise it is unconfirmed. Check the
   host independently. Changes when other targets or job isolation have a
   tested execution and cancellation contract.
+- **RDP sees snapshots, not intent.** `screenshot` in
+  `src-tauri/src/modules/assistant/task.rs` uses the latest task image, scaled
+  to at most 1568 pixels on the long edge. Resize invalidates it, but controls
+  can move without a resize. No Auto or rules: the same click can have a
+  different effect. Changes when the target control can be verified at input.
+- **RDP assistant input is a subset of manual input.** `parse` in
+  `src-tauri/src/modules/assistant/gesture.rs` accepts vertical scroll only.
+  Drag the scrollbar for sideways movement. The pinned connector drops the
+  server's horizontal wheel capability. Keys include navigation and editing
+  keys, F1 to F12, Context Menu and Windows. Letters and digits require a
+  modifier (Ctrl, Alt, Shift or Windows) and use US key positions, not
+  characters. Ctrl+Alt+Del stays manual.
+  Changes when `run` in `src-tauri/src/modules/rdp/session.rs` can
+  verify wheel support or the active layout, or the input policy changes.
+- **RDP text delivery is not proof of insertion.** `control` in
+  `src-tauri/src/modules/assistant/task.rs` prefers paste via Shift+Insert.
+  A remote listener may fetch the text before the editor. If the remote
+  clipboard updates late, its previous content can be pasted. Some fields refuse
+  paste or drop a final line break. A terminal can run pasted lines. If paste
+  is unavailable or clearly did nothing, typing is a single-line fallback.
+  An application or network stall can lose, reorder or substitute typed
+  characters despite pacing. Check the field before a separate Enter action.
+  Changes when the focused application can confirm the inserted text.
+- **An RDP chat pauses local clipboard sharing both ways on that connection.**
+  An AI paste can still offer its own text when outbound sharing is enabled.
+  It never reads either clipboard. The remote clipboard is replaced and
+  programs there can read and retain the text, even after Stop or End chat.
+  `ClipboardShared` in `src-tauri/src/modules/rdp/cliprdr.rs` requires fresh
+  focus after End chat. After an AI offer it waits for the remote to accept
+  a fresh normal list before serving local data. Reconnect if the remote
+  never answers. Once accepted, even a delayed Paste can fetch local data:
+  format requests do not identify the original action. Copy again remotely
+  and leave the pane for the reverse direction. Changes when requests can
+  be tied to a specific paste.
 - **Bounded evidence, not bounded spending.** `Context` in
   `src-tauri/src/modules/assistant/provider/context.rs` compacts text to
   512 KiB, retaining recent exchanges and marking omissions. Eight completed
