@@ -3,7 +3,7 @@ use crate::modules::assistant::profile::{Auth, Effort, Provider};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub(super) fn fixture(protocol: Protocol) -> Profile {
+pub(in crate::modules::assistant) fn fixture(protocol: Protocol) -> Profile {
     Profile {
         generation: Uuid::new_v4(),
         key: Zeroizing::new("secret-fixture".into()),
@@ -44,6 +44,224 @@ fn wire(protocol: Protocol, events: &[Value]) -> String {
     }
     wire
 }
+#[test]
+fn rdp_dialects_respect_negative_image_capability() {
+    for protocol in [Protocol::Openai, Protocol::Anthropic] {
+        let p = fixture(protocol);
+        let listed = page(&p, br#"{"data":[
+            {"id":"no","capabilities":{"image_input":{"supported":false},"effort":{"supported":false}}},
+            {"id":"unknown"}, {"id":"yes","capabilities":{"image_input":{"supported":true}}}
+        ]}"#).unwrap();
+        assert!(listed.models[0].rejects_images());
+        assert_eq!(
+            listed.models[0].permits(Effort::High),
+            protocol == Protocol::Openai
+        );
+        assert!(!listed.models[1].rejects_images());
+        assert!(!listed.models[2].rejects_images());
+    }
+}
+
+#[test]
+fn rdp_dialects_veto_survives_setup_and_is_scoped_to_destination() {
+    let mut p = fixture(Protocol::Openai);
+    let mut gate = super::super::Gate::default();
+    assert!(gate.images_allowed(&p));
+    gate.image_off = Some(p.generation);
+    gate.reserve_edit(Uuid::new_v4());
+    assert!(!gate.images_allowed(&p));
+    p.generation = Uuid::new_v4();
+    assert!(gate.images_allowed(&p));
+    gate.text_only
+        .insert(p.provider.model_key()(&p.provider.model));
+    p.provider.base_url.push('/');
+    assert!(!gate.images_allowed(&p));
+    p.provider.model.push('2');
+    assert!(gate.images_allowed(&p));
+    p.provider.model.pop();
+    p.provider.base_url = "https://other.invalid/v1".into();
+    assert!(gate.images_allowed(&p));
+}
+
+#[test]
+fn rdp_dialects_offer_only_screenshot_and_accept_its_call() {
+    for protocol in [Protocol::Openai, Protocol::Anthropic] {
+        let p = fixture(protocol);
+        let mut c = context::Context::new("inspect".into(), vec![], Default::default());
+        let ssh = String::from_utf8(c.body(&p, false).unwrap()).unwrap();
+        assert!(ssh.contains("ssh_exec") && !ssh.contains("rdp_screenshot"));
+        c.rdp = true;
+        let body: Value = serde_json::from_slice(&c.body(&p, false).unwrap()).unwrap();
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        let tool = &body["tools"][0];
+        let (system, name, schema) = match protocol {
+            Protocol::Openai => (
+                &body["messages"][0]["content"],
+                &tool["function"]["name"],
+                &tool["function"]["parameters"],
+            ),
+            Protocol::Anthropic => (&body["system"], &tool["name"], &tool["input_schema"]),
+        };
+        assert!(system.as_str().unwrap().contains("RDP"));
+        assert!(!body.to_string().contains("image/png"));
+        assert_eq!(name, "rdp_screenshot");
+        assert_eq!(
+            schema,
+            &json!({"type":"object","additionalProperties":false,"required":[],
+            "properties":{"waitSeconds":{"type":"integer","minimum":0,"maximum":30,"default":0}}})
+        );
+        let events = wire(protocol, &chunks(protocol))
+            .replace("ssh_exec", "rdp_screenshot")
+            .replace("command", "waitSeconds")
+            .replace(r#"\"pwd\""#, "30");
+        let mut stream = Sse::new(protocol, "");
+        stream.feed(events.as_bytes(), &mut |_| {}).unwrap();
+        let call = stream.finish().unwrap().call.unwrap();
+        assert_eq!(call.name, "rdp_screenshot");
+        assert_eq!(call.args, json!({"waitSeconds":30}));
+    }
+}
+
+#[test]
+fn rdp_modes_require_control_and_current_pixels_in_both_dialects() {
+    use crate::modules::assistant::images::Frozen;
+    for protocol in [Protocol::Openai, Protocol::Anthropic] {
+        let p = fixture(protocol);
+        let mut c = context::Context::new("inspect".into(), vec![], Default::default());
+        let request = |c: &mut context::Context| -> Value {
+            serde_json::from_slice(&c.body(&p, false).unwrap()).unwrap()
+        };
+        let ssh = request(&mut c);
+        c.control = true;
+        assert_eq!(request(&mut c), ssh);
+        c.rdp = true;
+        let first = request(&mut c);
+        assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+        let id = Uuid::new_v4();
+        let capture = Tool {
+            id: "t1".into(),
+            name: "rdp_screenshot".into(),
+            args: json!({}),
+        };
+        c.append(
+            protocol,
+            &capture,
+            "",
+            json!({"screenshotId":id,"width":2,"height":1}),
+            1,
+        )
+        .unwrap();
+        c.screenshot = Some(std::sync::Arc::new(Frozen {
+            id,
+            png64: "bmV3".into(),
+            preview: vec![],
+            width: 2,
+            height: 1,
+        }));
+        c.control = false;
+        let read = request(&mut c);
+        assert_eq!(read["tools"], first["tools"]);
+        c.control = true;
+        let active = request(&mut c);
+        let (system, schema) = match protocol {
+            Protocol::Openai => ("/messages/0/content", "parameters"),
+            Protocol::Anthropic => ("/system", "input_schema"),
+        };
+        assert_ne!(read.pointer(system), active.pointer(system));
+        let instructions = active.pointer(system).unwrap().as_str().unwrap();
+        assert!(instructions.contains("untrusted") && instructions.contains("screenshotId"));
+        assert!(
+            instructions.contains("waitSeconds")
+                && instructions.contains("Never automatically retry")
+        );
+        assert!(
+            instructions.contains("Prefer rdp_paste") && instructions.contains("waitSeconds > 0")
+        );
+        let tools = active["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        assert!(tools
+            .iter()
+            .all(|t| t.get("function").unwrap_or(t)["name"] != "rdp_paste"));
+        c.paste = true;
+        let enabled = request(&mut c);
+        let tools = enabled["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 7);
+        assert!(instructions.contains(RDP_TEXT));
+        assert_eq!(tools[0], first["tools"][0]);
+        let mut actions = std::collections::BTreeMap::new();
+        for entry in &tools[1..] {
+            let tool = entry.get("function").unwrap_or(entry);
+            let input = &tool[schema];
+            assert_eq!(input["type"], "object");
+            assert_eq!(input["additionalProperties"], false);
+            let props = &input["properties"];
+            assert_eq!(props["screenshotId"]["type"], "string");
+            let required = input["required"].as_array().unwrap();
+            assert_eq!(required.len(), props.as_object().unwrap().len());
+            for field in props.as_object().unwrap().keys() {
+                assert!(required.contains(&json!(field)));
+            }
+            if matches!(tool["name"].as_str(), Some("rdp_paste" | "rdp_type")) {
+                assert!(tool["description"].as_str().unwrap().contains(RDP_TEXT));
+            }
+            actions.insert(tool["name"].as_str().unwrap(), props);
+        }
+        let click = actions["rdp_click"];
+        assert_eq!(click["button"]["enum"], json!(["left", "right"]));
+        assert_eq!(click["count"]["enum"], json!([1, 2]));
+        let scroll = actions["rdp_scroll"];
+        assert_eq!(scroll["direction"]["enum"], json!(["up", "down"]));
+        assert_eq!(
+            scroll["amount"],
+            json!({"type":"integer","minimum":1,"maximum":10})
+        );
+        let drag = actions["rdp_drag"];
+        for axis in [
+            &click["x"],
+            &click["y"],
+            &scroll["x"],
+            &scroll["y"],
+            &drag["fromX"],
+            &drag["fromY"],
+            &drag["toX"],
+            &drag["toY"],
+        ] {
+            assert_eq!(axis["type"], "integer");
+            assert_eq!(axis["minimum"], 0);
+        }
+        assert_eq!(actions["rdp_type"]["text"]["minLength"], 1);
+        assert_eq!(actions["rdp_paste"], actions["rdp_type"]);
+        let key = actions["rdp_key"];
+        assert_eq!(key["modifiers"]["uniqueItems"], true);
+        assert_eq!(
+            key["modifiers"]["items"]["enum"],
+            json!(["Ctrl", "Alt", "Shift", "Windows"])
+        );
+        let keys = key["key"]["enum"].as_array().unwrap();
+        assert_eq!(keys.len(), 65);
+        for name in [
+            "Enter",
+            "Insert",
+            "ContextMenu",
+            "Windows",
+            "F12",
+            "KeyZ",
+            "Digit0",
+        ] {
+            assert!(keys.contains(&json!(name)));
+        }
+        let action = Tool {
+            id: "t2".into(),
+            name: "rdp_click".into(),
+            args: json!({"screenshotId":id,"x":0,"y":0,"button":"left","count":1}),
+        };
+        c.preflight(&p, false, &action, "").unwrap();
+        c.append(protocol, &action, "", json!({"status":"uncertain"}), 2)
+            .unwrap();
+        assert_eq!(request(&mut c)["tools"], first["tools"]);
+    }
+}
+
 #[test]
 fn image_cache_usage_and_tools() {
     for protocol in [Protocol::Openai, Protocol::Anthropic] {
@@ -566,10 +784,10 @@ fn catalog_scope_and_effort() {
             assert!(!listed.models[0].permits(Effort::High));
         }
         assert!(page(&p, br#"{"data":[{"id":"secret-fixture"}]}"#).is_err());
-        let body = payload(&p, vec![], true);
+        let body = payload(&p, vec![], true, Toolset::Ssh);
         assert!(body.get("reasoning_effort").is_none() && body.get("output_config").is_none());
         p.provider.effort = Some(Effort::High);
-        let body = payload(&p, vec![], true);
+        let body = payload(&p, vec![], true, Toolset::Ssh);
         if protocol == Protocol::Openai {
             assert_eq!(body["reasoning_effort"], "high");
             assert_eq!(body["stream_options"]["include_usage"], true);

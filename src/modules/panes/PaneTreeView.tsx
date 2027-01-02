@@ -45,6 +45,7 @@ import { cn } from "@/lib/utils";
 import { type EditorPaneHandle } from "@/modules/editor";
 import { useExplorerIconsReady } from "@/modules/explorer/lib/iconResolver";
 import { WorkspaceBoard } from "@/modules/workspaces/WorkspaceBoard";
+import { RdpSharingBadge } from "@/modules/assistant/AssistantPanel";
 import { RdpPane } from "@/modules/rdp/RdpPane";
 import { fireRdpPaneAction } from "@/modules/rdp/paneActions";
 import { TerminalPane, type TerminalPaneHandle } from "@/modules/terminal";
@@ -887,6 +888,7 @@ function PaneLeafFrame({
                 </button>
               </IconTooltip>
             )}
+            {node.leafKind === "rdp" && <RdpSharingBadge leafId={node.id} />}
             {/* Ctrl+Alt+Del, as a button, because the real chord never arrives:
                 on Windows it is a Secure Attention Sequence the OS consumes
                 before any application sees it, and elsewhere the browser does

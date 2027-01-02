@@ -2,21 +2,26 @@ import assert from "node:assert/strict";
 import { setDirtySink } from "@/lib/dirtySink";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { AssistantPanel, AssistantStatus } from "@/modules/assistant/AssistantPanel";
+import {
+  AssistantPanel,
+  AssistantStatus,
+  RdpSharingBadge,
+} from "@/modules/assistant/AssistantPanel";
 import { assistant as runtime } from "@/modules/assistant/assistantRuntime";
 import type {
   AssistantApi,
-  Binding,
+  SshBinding,
   Chat,
   Config,
   Event,
+  RdpAction,
   Job,
   Task,
 } from "@/modules/assistant/bridge";
 import { createAssistant } from "@/modules/assistant/lifecycle";
 import { scrollConversation } from "@/modules/assistant/Conversation";
 
-const binding: Binding = { leafId: 7, shellId: 8, sessionId: 9, binding: "original" };
+const binding: SshBinding = { leafId: 7, shellId: 8, sessionId: 9, binding: "original" };
 const target = { host: "test.invalid", user: "test", port: 22, fingerprint: "test", leafId: 7 };
 const chat: Chat = {
   target,
@@ -60,7 +65,7 @@ let seq = 0;
 function emit(data: Event["data"], patch: Partial<Event> = {}) {
   listener({ chatId: "a", revision: 1, seq: ++seq, taskId: "first", data, ...patch });
 }
-let live: Binding | undefined = binding;
+let live: SshBinding | undefined = binding;
 const sent: Parameters<AssistantApi["send"]>[0][] = [];
 const actions: string[] = [];
 const api: AssistantApi = {
@@ -162,6 +167,14 @@ emit({ text: "visible" });
 const history = state().history;
 emit({ text: "stale" }, { revision: 0 });
 emit({ text: "foreign" }, { chatId: "b" });
+const gesture: RdpAction = {
+  id: "gesture",
+  ordinal: 2,
+  mode: "ask",
+  summary: "Double left click (12, 34)",
+  status: "committed",
+};
+emit({ rdpAction: gesture });
 emit({ text: "duplicate" }, { seq: 1 });
 emit({ text: "foreign task" }, { taskId: "other" });
 assert.equal(state().history, history);
@@ -1035,8 +1048,594 @@ newest = { ...config, generation: "three" };
 await overtakenSave.providerChanged("two");
 await inTransit;
 assert.equal(overtakenSave.store.getState().config, newest, "ignore the superseded Save reply");
+const desktop = { ...chat, target: { ...target, port: 3389, kind: "rdp" as const } };
+const rdpBinding = { kind: "rdp" as const, leafId: 7, sessionId: 9, binding: "desk" };
+const rdpApi: AssistantApi = {
+  ...api,
+  async open(input, receive) {
+    assert.deepEqual(input, { ...rdpBinding, generation: "one" });
+    listener = receive;
+    return desktop;
+  },
+  async mode(input) {
+    return { ...desktop, mode: input.mode };
+  },
+  async view(input) {
+    assert.deepEqual(input, {
+      ...rdpBinding,
+      chatId: desktop.chatId,
+      revision: input.revision,
+      action: input.action,
+    });
+    return { ...(await api.view(input)), target: desktop.target };
+  },
+};
+const screen = createAssistant(
+  rdpApi,
+  () => binding,
+  () => true,
+  () => true,
+);
+const screenState = screen.store.getState;
+await screen.navigate(7, true);
+assert.equal(screenState().eligible, false, "an SSH shell cannot make an RDP pane eligible");
+for (const eventFirst of [true, false]) {
+  const attempt = screen.rdpAttempt(7);
+  const event = () => attempt.connected();
+  const reply = () => attempt.opened({ id: 9, binding: "desk" }, true);
+  (eventFirst ? event : reply)();
+  assert.equal(screenState().eligible, false);
+  (eventFirst ? reply : event)();
+  assert.equal(screenState().eligible, true);
+  attempt.dispose();
+  assert.equal(screenState().eligible, false);
+}
+const dead = screen.rdpAttempt(7);
+dead.connected();
+dead.dispose();
+dead.opened({ id: 9, binding: "desk" }, true);
+assert.equal(screenState().eligible, false, "disconnect before reply");
+const unbound = screen.rdpAttempt(7);
+unbound.opened({ id: 9, binding: null }, true);
+unbound.connected();
+assert.equal(screenState().eligible, false);
+const connect = (dock: typeof screen, clipboard = true) => {
+  const attempt = dock.rdpAttempt(7);
+  attempt.connected();
+  attempt.opened({ id: 9, binding: "desk" }, clipboard);
+  return attempt;
+};
+for (const leaves of [[7], null]) {
+  const scope = leaves ? "pane close" : "window quit";
+  const order: string[] = [];
+  let reply!: () => void;
+  const hold = (name: string) => () => {
+    order.push(name);
+    return new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+  };
+  const dock = createAssistant(
+    { ...rdpApi, endSharing: hold("end"), close: hold("close") },
+    () => undefined,
+    () => true,
+  );
+  connect(dock);
+  await dock.navigate(7, true);
+  await dock.show();
+  await dock.open();
+  dock.guard(leaves, () => order.push("dispose"));
+  emit({ rdpAction: gesture });
+  const decision = dock.decide(true);
+  // A settlement event cannot substitute for the reply, and quit need not wait for the event.
+  if (leaves) emit({ rdpAction: { ...gesture, status: "sent" } });
+  await turn();
+  assert.deepEqual(order, ["end"], `${scope} waits for End sharing`);
+  reply();
+  await turn();
+  assert.deepEqual(order, ["end", "close"], `${scope} waits for Close`);
+  reply();
+  await decision;
+  if (!leaves) emit({ rdpAction: { ...gesture, status: "uncertain" } });
+  assert.deepEqual(order, ["end", "close", "dispose"], scope);
+}
+for (const switchAt of ["after close", "during close", "before disconnect"]) {
+  const dock = createAssistant(
+    rdpApi,
+    (leafId) => (leafId === 8 ? { ...binding, leafId } : undefined),
+    () => true,
+  );
+  const state = dock.store.getState;
+  connect(dock);
+  await dock.navigate(7, true);
+  await dock.show();
+  await dock.open();
+  if (switchAt === "before disconnect") await dock.navigate(8);
+  emit({ error: { code: "disconnected" } }, { revision: 2, taskId: null });
+  if (switchAt === "during close") await dock.navigate(8);
+  await turn();
+  assert.equal(state().chat, null, switchAt);
+  if (switchAt === "after close") {
+    assert.match(state().error!, /Disconnected/, "keep the warning on RDP setup");
+    await dock.navigate(8);
+  }
+  assert.ok(state().eligible, "connected SSH setup");
+  assert.equal(state().error, null, `no RDP disconnect on SSH when switching ${switchAt}`);
+}
+const old = connect(screen);
+await screen.show();
+const opening = screen.open();
+assert.equal(screen.holdsClipboard(7, 9), true, "focus may overtake the Open reply");
+const winning = connect(screen);
+await opening;
+assert.equal(screenState().chat, null, "reconnect during open closes the orphan");
+assert.equal(actions.at(-1), "close");
+await screen.open();
+old.dispose();
+assert.equal(screenState().chat, desktop, "old cleanup cannot retire the winner");
+assert.equal(screenState().clipboardPaused, true);
+await screen.change({ mode: "auto" });
+assert.equal(screenState().chat?.mode, "ask");
+await screen.change({ mode: "read" });
+assert.equal(screenState().chat?.mode, "read", "use the existing per-chat mode field");
+await screen.images("pick");
+emit({ drop: { offer: "stale", x: 0, y: 0 } });
+assert.deepEqual(screenState().images, []);
+screen.edit({ text: "describe", includeTerminal: true });
+await screen.send();
+assert.deepEqual(sent.at(-1), {
+  chatId: "a",
+  revision: 1,
+  sendSeq: 1,
+  text: "describe",
+  imageIds: [],
+  includeTerminal: false,
+});
+emit({ task: { ...task, phase: "review" } });
+await screen.endSharing();
+assert.equal(actions.at(-1), "end", "Stop does not need a job or sharing grant");
+emit({ state: { ...desktop, sharing: true } });
+assert.equal(screenState().chat?.sharing, true);
+emit({ state: { ...desktop, sharing: false } }, { seq: seq - 1 });
+assert.equal(screenState().chat?.sharing, true, "old state cannot hide the badge");
+await screen.navigate(null);
+emit({ state: { ...desktop, sharing: true } });
+assert.equal(screenState().chat?.sharing, false, "late grant cannot undo suspension");
+assert.equal(screenState().clipboardPaused, true);
+assert.equal(screen.holdsClipboard(7, 9), true, "the clipboard stays paused through suspension");
+assert.equal(screen.holdsClipboard(8, 9), false);
+assert.equal(screen.holdsClipboard(7, 10), false);
+await screen.navigate(7, true);
+await screen.resume();
+assert.equal(screenState().suspended, false);
+emit({ error: { code: "provider" } }, { revision: 3 });
+assert.match(screenState().error!, /Provider request failed/);
+await screen.navigate(8);
+assert.ok(screenState().error, "a suspended RDP chat still owns its banner");
+winning.dispose();
+assert.equal(screenState().error, null, "no RDP provider banner on the SSH setup");
+assert.equal(screenState().chat, null, "background disconnect closes the bound chat");
+assert.equal(screenState().clipboardPaused, false);
+assert.equal(screen.holdsClipboard(7, 9), false);
+for (const early of [true, false]) {
+  const dock = createAssistant(
+    {
+      ...rdpApi,
+      async open(input, receive) {
+        const opened = await rdpApi.open(input, receive);
+        if (early) suspend();
+        return opened;
+      },
+    },
+    () => undefined,
+    () => true,
+  );
+  const suspend = () =>
+    emit({ state: { ...desktop, revision: 2, view: "suspended" } }, { revision: 2 });
+  connect(dock, false);
+  await dock.navigate(7, true);
+  await dock.show();
+  await dock.open();
+  if (!early) suspend();
+  assert.equal(dock.store.getState().clipboardPaused, false, "Clipboard: Off");
+  assert.equal(dock.store.getState().suspended, true);
+  const resuming = dock.resume();
+  const leaving = dock.navigate(null);
+  const returning = dock.navigate(7, true);
+  await Promise.all([resuming, leaving, returning]);
+  assert.equal(dock.store.getState().suspended, true, "leaving and returning invalidates Resume");
+  await dock.close();
+}
+let foreground = true;
+const hidden = createAssistant(
+  rdpApi,
+  () => undefined,
+  () => foreground,
+);
+connect(hidden);
+await hidden.navigate(7, true);
+await hidden.show();
+const pendingOpen = hidden.open();
+foreground = false;
+await pendingOpen;
+assert.equal(hidden.store.getState().chat, null, "leave no chat after a minimized Open");
+let closeFails = true;
+const failedClose = createAssistant(
+  {
+    ...rdpApi,
+    async close() {
+      if (closeFails) throw { code: "busy" };
+    },
+  },
+  () => undefined,
+  () => true,
+);
+connect(failedClose);
+await failedClose.navigate(7, true);
+await failedClose.show();
+await failedClose.open();
+emit({ state: { ...desktop, sharing: true } });
+await failedClose.endChat();
+assert.equal(
+  failedClose.store.getState().chat?.sharing,
+  true,
+  "never hide sharing after a failed close",
+);
+
+closeFails = false;
+const ending = failedClose.endChat();
+assert.ok(failedClose.holdsClipboard(7, 9));
+await ending;
+assert.equal(failedClose.holdsClipboard(7, 9), false);
+
+// The review can be over the desktop. A passive crossing must not even enter the RDP queue.
+let mainFocused = true;
+let rejectContinue = false;
+const mouse = createAssistant(
+  {
+    ...rdpApi,
+    async task(input) {
+      if (input.action === "continue" && rejectContinue) throw { code: "stale" };
+      return rdpApi.task(input);
+    },
+  },
+  () => undefined,
+  () => mainFocused,
+);
+connect(mouse);
+await mouse.navigate(7, true);
+await mouse.show();
+await mouse.open();
+const hover = (x: number, y = 597) => mouse.allowHover(7, 9, x, y);
+const review = () => emit({ task: { ...task, phase: "review" } });
+assert.ok(hover(123), "normal hover without a review");
+mouse.edit({ text: "view" });
+const starting = mouse.send();
+assert.equal(hover(745), false, "Send precedes its review event");
+await starting;
+assert.equal(hover(760), false, "a fast Send reply does not end review");
+review();
+assert.ok(mouse.allowHover(8, 9, 760, 597));
+assert.ok(mouse.allowHover(7, 10, 760, 597));
+assert.equal(hover(760), false, "share review");
+mainFocused = false;
+emit({ state: { ...desktop, sharing: true } });
+emit({ task });
+assert.equal(hover(760), false, "the approval can overtake window focus");
+mainFocused = true;
+assert.equal(hover(760), false, "stationary pointer on return");
+assert.equal(hover(767, 590), false, "small movement over the old button");
+assert.ok(hover(780), "deliberate motion takes over without a timer or click");
+assert.ok(hover(781));
+review();
+assert.equal(hover(500), false, "crossing to the action review");
+mainFocused = false;
+assert.equal(hover(600), false);
+mainFocused = true;
+assert.equal(hover(856), false, "focus can overtake the action decision");
+emit({ task: { ...task, phase: "wait" } });
+assert.equal(hover(856), false);
+assert.ok(hover(860, 620));
+review();
+emit({ task: { ...task, phase: "wait" } });
+assert.equal(hover(820), false, "approval before the first exposed move");
+mouse.manualInput(7, 9, "mouseDown");
+assert.equal(actions.at(-1), "pause", "a press takes over immediately");
+assert.ok(hover(821), "a deliberate pane press clears the jitter guard");
+emit({ task: { ...task, phase: "paused" } });
+rejectContinue = true;
+await mouse.task("continue");
+assert.ok(hover(822), "a rejected Continue cannot leave hover disabled");
+rejectContinue = false;
+await mouse.task("continue");
+assert.equal(hover(750), false, "Continue reply before review event");
+review();
+assert.equal(hover(760), false, "Continue review");
+mouse.manualInput(7, 9, "wheel");
+assert.equal(actions.at(-1), "pause", "wheel during review still requests takeover");
+await mouse.endSharing();
+assert.equal(actions.at(-1), "end");
+emit({ task: { ...task, phase: "cancelled" } });
+const elevation = mouse.change({ mode: "yolo" });
+assert.equal(hover(615), false, "opening the YOLO review");
+emit({ state: { ...desktop, pendingMode: "yolo" } });
+assert.equal(hover(760), false);
+await elevation;
+assert.equal(hover(760), false, "YOLO reply before exposed pane motion");
+assert.ok(hover(800));
+await mouse.exit();
+assert.equal(actions.at(-1), "exit");
+emit({ state: { ...desktop, sharing: true } });
+mouse.edit({ text: "still sharing" });
+const followUp = mouse.send();
+emit({ task: { ...task, phase: "review" } }, { taskId: "next" });
+assert.ok(hover(660), "the initial checkpoint of a shared Send has no native review");
+await followUp;
+emit({ task }, { taskId: "next" });
+assert.ok(hover(661));
+emit({ task: { ...task, phase: "paused" } }, { taskId: "next" });
+const resuming = mouse.task("continue");
+emit({ task: { ...task, phase: "review" } }, { taskId: "next" });
+await resuming;
+assert.equal(hover(730), false, "Continue event before reply");
+emit({ task }, { taskId: "next" });
+assert.equal(hover(730), false);
+assert.ok(hover(738), "eight CSS pixels of motion are deliberate");
+await mouse.close();
+assert.ok(hover(760));
+
+const capture: RdpAction = {
+  id: "shot",
+  ordinal: 1,
+  mode: "read",
+  summary: "Screenshot after 30 seconds",
+  status: "captured",
+};
+const typed: RdpAction = {
+  id: "typing",
+  ordinal: 5,
+  mode: "yolo",
+  summary: "Type 300 characters. Characters may arrive incorrectly.",
+  status: "committed",
+};
+const offer: RdpAction = {
+  id: "paste",
+  ordinal: 3,
+  mode: "ask",
+  summary: "Paste 30 characters, 2 line breaks",
+  status: "committed",
+};
+const pasteSent: RdpAction = {
+  ...offer,
+  status: "sent",
+  summary: "Paste: Shift+Insert and text sent. Check the field. 30 characters, 2 line breaks.",
+};
+const pendingPaste = { ...offer, id: "withdrawn", ordinal: 4 };
+const withdrawn: RdpAction = {
+  ...pendingPaste,
+  status: "notSent",
+  summary:
+    "Paste: Shift+Insert sent. The remote did not request the text within 5 seconds. Offer withdrawn. Check the field for unexpected content.",
+};
+const pauses: Parameters<AssistantApi["task"]>[0][] = [];
+const control = createAssistant(
+  {
+    ...rdpApi,
+    async task(input) {
+      pauses.push(input);
+    },
+    async mode(input) {
+      return { ...desktop, revision: input.revision + 1, mode: input.mode };
+    },
+    async rules() {
+      return assert.fail("no SSH rules on RDP");
+    },
+    async exit() {
+      emit({ state: { ...desktop, revision: 5 } }, { revision: 5 });
+    },
+  },
+  () => undefined,
+  () => true,
+);
+const controlState = control.store.getState;
+connect(control);
+await control.navigate(7, true);
+await control.show();
+await control.open();
+await control.change({ rules: [] });
+assert.equal(controlState().error, null, "the rules command was not called");
+control.edit({ text: "test" });
+await control.send();
+emit({ task });
+emit({ rdpAction: capture });
+emit({ rdpAction: gesture });
+const cards = () =>
+  controlState().history.flatMap((card) => ("rdpAction" in card ? [card.rdpAction] : []));
+assert.deepEqual(cards(), [capture, gesture]);
+emit({ rdpAction: offer });
+emit({ rdpAction: pasteSent });
+emit({ rdpAction: pendingPaste });
+await control.change({ mode: "read" });
+emit({ rdpAction: { ...gesture, status: "sent" } });
+emit({ rdpAction: withdrawn });
+emit({ rdpAction: pendingPaste }, { seq: seq - 1 });
+assert.deepEqual(
+  cards(),
+  [capture, { ...gesture, status: "sent" }, pasteSent, withdrawn],
+  "a mode reply can overtake dispatch",
+);
+assert.equal(controlState().chat?.mode, "read");
+emit({ task: { ...task, phase: "cancelled" } }, { revision: 2 });
+const elevate = control.change({ mode: "yolo" });
+emit({ state: { ...desktop, revision: 3, mode: "read", pendingMode: "yolo" } }, { revision: 3 });
+assert.equal(controlState().chat?.mode, "read");
+await control.exit();
+await elevate;
+assert.equal(controlState().chat?.mode, "ask", "a late YOLO reply cannot undo Exit");
+await control.change({ mode: "yolo" });
+emit({ state: { ...desktop, revision: 6, mode: "yolo", sharing: true } }, { revision: 6 });
+assert.equal(controlState().chat?.mode, "yolo");
+control.edit({ text: "type" });
+await control.send();
+emit({ task }, { revision: 6, taskId: "type" });
+emit({ rdpAction: typed }, { revision: 6, taskId: "type" });
+control.manualInput(8, 9, "mouseMove");
+control.manualInput(7, 10, "keyDown");
+control.manualInput(7, 9, "releaseAll");
+assert.equal(pauses.length, 0);
+control.manualInput(7, 9, "mouseMove");
+control.manualInput(7, 9, "mouseDown");
+await Promise.resolve();
+control.manualInput(7, 9, "keyDown");
+assert.deepEqual(pauses.at(0), { chatId: "a", revision: 6, taskId: "type", action: "pause" });
+emit({ state: { ...desktop, revision: 7, mode: "yolo" } }, { revision: 7 });
+emit({ task: { ...task, phase: "paused" } }, { revision: 7, taskId: "type" });
+control.manualInput(7, 9, "wheel");
+assert.equal(pauses.length, 1);
+await control.task("continue");
+assert.equal(pauses.at(-1)?.action, "continue");
+emit({ task: { ...task, phase: "review" } }, { revision: 7, taskId: "type" });
+control.manualInput(7, 9, "unicodeDown");
+assert.equal(pauses.length, 3, "pause again after Continue");
+assert.equal(pauses.at(-1)?.action, "pause");
+await control.endSharing();
+emit({ task: { ...task, phase: "cancelled" } }, { revision: 7, taskId: "type" });
+const partial = { ...typed, status: "uncertain" as const };
+emit({ rdpAction: partial }, { revision: 7, taskId: null, chatId: "other" });
+assert.deepEqual(cards().at(-1), typed);
+control.edit({ text: "next" });
+await control.send();
+emit({ task }, { revision: 7, taskId: "second" });
+emit({ rdpAction: partial }, { revision: 7, taskId: "second" });
+emit({ rdpAction: typed }, { revision: 7, seq: seq - 1 });
+assert.deepEqual(cards(), [capture, { ...gesture, status: "sent" }, pasteSent, withdrawn, partial]);
+assert.deepEqual(
+  controlState().history.at(-1),
+  { user: "next" },
+  "settle in place, not under the new task",
+);
+assert.equal(controlState().chat?.sharing, false);
+assert.equal(controlState().chat?.mode, "yolo", "Stop does not exit YOLO");
+assert.equal(controlState().bytes, Buffer.byteLength(JSON.stringify(controlState().history)) - 1);
+const shortcut = {
+  ...gesture,
+  id: "keys",
+  summary:
+    "Ctrl+W\nSent as the US key position. Another remote keyboard layout can read it as a different letter.",
+};
+emit({ rdpAction: shortcut }, { revision: 7, taskId: "second" });
+emit({ state: { ...desktop, revision: 8 } }, { revision: 8 });
+emit({ rdpAction: { ...shortcut, status: "sent" } }, { revision: 7, taskId: null });
+assert.equal(
+  cards().at(-1)?.status,
+  "sent",
+  "a write can settle after its task and revision retire",
+);
+assert.equal(controlState().chat?.mode, "ask");
+emit({ state: { ...desktop, revision: 7, mode: "yolo", sharing: true } }, { revision: 7 });
+assert.equal(controlState().chat?.sharing, false);
+for (let i = 0; i < 70; i++)
+  emit({ rdpAction: { ...capture, id: String(i), summary: "x".repeat(8192) } }, { revision: 8 });
+assert.ok(controlState().trimmed > 0 && controlState().bytes < 512 * 1024);
+await control.close();
+emit({ rdpAction: partial }, { revision: 7, taskId: null });
+assert.deepEqual(cards(), []);
+await control.open();
+assert.equal(controlState().chat?.mode, "ask");
+emit({ error: { code: "provider" } }, { taskId: null });
+await control.endChat();
+assert.ok(controlState().error, "the provider banner is still relevant on the same transport");
+await control.navigate(8);
+assert.equal(
+  controlState().error,
+  null,
+  "closing before navigation also clears the cross-transport banner",
+);
+
+const exiting = createAssistant(
+  {
+    ...rdpApi,
+    async exit() {
+      await turn();
+      throw { code: "stale" };
+    },
+  },
+  () => undefined,
+  () => true,
+);
+connect(exiting);
+await exiting.navigate(7, true);
+await exiting.show();
+await exiting.open();
+emit({ state: { ...desktop, mode: "yolo" } });
+const leavingMode = exiting.exit();
+await exiting.close();
+await leavingMode;
+assert.equal(
+  exiting.store.getState().error,
+  null,
+  "a late Exit failure belongs to the closed chat",
+);
+
+const failedSsh = await startedDock({});
+emit({ error: { code: "provider" } });
+await failedSsh.close();
+await failedSsh.navigate(7, true);
+assert.equal(failedSsh.store.getState().error, null, "no SSH provider banner on RDP setup");
+
 // React's server renderer reads Zustand's initial snapshot, not the live store.
 const snapshot = runtime.store.getInitialState();
+const fitDock = createAssistant(
+  rdpApi,
+  () => undefined,
+  () => true,
+);
+const fitStrip = () => {
+  Object.assign(snapshot, fitDock.store.getState());
+  return renderToStaticMarkup(createElement(AssistantStatus, { leafId: 7, rdp: true }));
+};
+await fitDock.navigate(7, true);
+const fixed = fitDock.rdpAttempt(7);
+assert.equal(fitStrip(), "", "fixed desktop needs no early strip");
+for (const eventFirst of [true, false]) {
+  const attempt = fitDock.rdpAttempt(7);
+  attempt.reserveFit();
+  fixed.dispose();
+  const reserved = fitStrip();
+  assert.match(reserved, /RDP assistant/, "reserve the actual strip before measuring Fit to pane");
+  assert.match(reserved, /inert=""/, "no focusable control while connecting");
+  assert.match(reserved, /invisible/, "reserve space without offering an unbound assistant");
+  await fitDock.navigate(null, true);
+  assert.equal(fitStrip(), "", "no reservation behind a float");
+  await fitDock.navigate(7, true);
+  const reply = () => attempt.opened({ id: 9, binding: "desk" }, true);
+  if (eventFirst) attempt.connected();
+  else reply();
+  assert.equal(fitDock.store.getState().eligible, false);
+  assert.equal(fitStrip(), reserved, "neither half of the handshake changes layout");
+  if (eventFirst) reply();
+  else attempt.connected();
+  assert.equal(
+    fitStrip(),
+    reserved.replace(' inert=""', "").replace(" invisible", ""),
+    "binding reveals the same strip without changing its layout",
+  );
+  attempt.dispose();
+  assert.equal(fitStrip(), "");
+}
+const cancelledFit = fitDock.rdpAttempt(7);
+cancelledFit.reserveFit();
+cancelledFit.dispose();
+cancelledFit.connected();
+cancelledFit.opened({ id: 9, binding: "late" }, true);
+assert.equal(fitStrip(), "", "cancelled attempts cannot reclaim strip space");
+const noBinding = fitDock.rdpAttempt(7);
+noBinding.reserveFit();
+noBinding.connected();
+noBinding.opened({ id: 9, binding: null }, true);
+assert.equal(fitStrip(), "", "no strip without a binding");
+noBinding.dispose();
+Object.assign(snapshot, runtime.store.getState());
 const panel = () =>
   renderToStaticMarkup(createElement(AssistantPanel, { collapsed: false, controls: null }));
 const status = () => renderToStaticMarkup(createElement(AssistantStatus, { leafId: 7 }));
@@ -1092,6 +1691,59 @@ assert.doesNotMatch(panel(), /<textarea/);
 assert.match(status(), /<textarea/);
 snapshot.suspended = true;
 assert.doesNotMatch(panel() + status(), /<textarea|printf hello|bad&lt;/);
+Object.assign(snapshot, { ...screenState(), rdp: true, eligible: true, visible: true });
+assert.match(panel(), /clipboard sharing pauses in both directions.*until End chat/is);
+assert.match(panel(), /AI paste replaces the remote clipboard.*remote programs can read/is);
+assert.match(
+  panel(),
+  /remote accepts normal sharing.*delayed Paste.*local clipboard.*Start RDP chat/is,
+);
+Object.assign(snapshot, { chat: desktop, task: { ...task, phase: "review" } });
+assert.match(panel(), /Message for RDP assistant/);
+assert.doesNotMatch(panel() + status(), /SSH|Include terminal|PNG|Auto|permission rules/);
+for (const mode of ["read", "ask", "yolo"]) assert.ok(panel().includes(`value="${mode}"`));
+assert.match(panel(), /aria-label="Mode".*<textarea/s);
+assert.match(panel(), /Ask.*each action/s);
+assert.match(status(), />Stop</, "Stop from native review without a job");
+const badges = (leafId: number) => renderToStaticMarkup(createElement(RdpSharingBadge, { leafId }));
+assert.equal(badges(7), "");
+snapshot.clipboardPaused = true;
+assert.match(badges(7), /aria-label="Local clipboard sharing paused until End chat"/);
+assert.match(panel(), /Local clipboard sharing paused until End chat/);
+assert.doesNotMatch(badges(7), /AI can see/);
+snapshot.chat = { ...desktop, sharing: true };
+assert.match(badges(7), /aria-label="AI can see this desktop"/);
+assert.equal(badges(8), "");
+snapshot.chat = { ...desktop, pendingMode: "yolo" };
+assert.match(status(), /Exit YOLO/);
+assert.doesNotMatch(badges(7), /YOLO/);
+snapshot.chat = { ...desktop, mode: "yolo" };
+assert.match(badges(7), /aria-label="YOLO/);
+assert.doesNotMatch(badges(7), /AI can see/);
+assert.match(panel(), /without.*prompt/i);
+snapshot.chat = { ...desktop, mode: "yolo", sharing: true };
+assert.match(badges(7), /AI can see/);
+assert.match(badges(7), /YOLO/);
+assert.equal(badges(8), "");
+snapshot.history = [
+  capture,
+  shortcut,
+  { ...gesture, summary: "<script>\u202e", status: "sent" as const },
+  partial,
+  pasteSent,
+  withdrawn,
+].map((rdpAction) => ({ rdpAction }));
+assert.match(panel(), /Screenshot after 30 seconds/);
+assert.match(panel(), /Ctrl[+]W\nSent as the US key position/);
+assert.match(panel(), /&lt;script&gt;\\u202e/);
+assert.match(panel(), /uncertain.*Type 300 characters.*Characters may arrive incorrectly/s);
+assert.match(panel(), /#3 · Ask · <strong>Sent · effect not confirmed/);
+assert.ok(panel().includes(pasteSent.summary));
+assert.match(panel(), /#4 · Ask · <strong>Text not sent/);
+assert.ok(panel().includes(withdrawn.summary));
+assert.doesNotMatch(panel(), /<script>|replay/i);
+snapshot.chat = { ...chat, sharing: true };
+assert.equal(badges(7), "");
 console.log(
   "Assistant: reservation, bounded streams, checkpoint, profile, recovery, disposal and static React controls passed",
 );

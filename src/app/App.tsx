@@ -838,7 +838,14 @@ export default function App() {
             </ResizablePanelGroup>
           </main>
 
-          <AssistantStatus leafId={activeLeafIsSsh && !railView ? activeLeafIdInTab : null} />
+          <AssistantStatus
+            leafId={
+              (activeLeafIsSsh || activeLeafKindCurrent === "rdp") && !railView
+                ? activeLeafIdInTab
+                : null
+            }
+            rdp={activeLeafKindCurrent === "rdp" && !railView}
+          />
           <StatusBar
             cwd={activeCwd}
             filePath={activeFilePath}

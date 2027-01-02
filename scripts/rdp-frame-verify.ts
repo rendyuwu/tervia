@@ -535,6 +535,14 @@ console.log("\n[input queue] a re-queued batch keeps every key transition");
   const releaseAll: RdpInputEvent = { kind: "releaseAll" };
 
   check("an empty batch stays empty", coalesceMoves([]), []);
+  const notch: RdpInputEvent = { kind: "wheel", vertical: true, delta: -120 };
+  const refused = [move(60, 113), notch, move(65, 113)];
+  const pending = [move(390, 250), notch, move(395, 250)];
+  check(
+    "retry replaces a trailing hover, never the target of either wheel",
+    coalesceMoves(refused.concat(pending)),
+    [move(60, 113), notch, move(390, 250), notch, move(395, 250)],
+  );
 
   const seam: RdpInputEvent[] = [
     move(1, 1),

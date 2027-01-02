@@ -24,12 +24,14 @@ Until `1.0.0`, only the latest minor gets security fixes.
   downgrade, and the session is established before the server authenticates.
 - **Local listeners bind `127.0.0.1`** (`-L`, `-D`). A `-R` rule listens on the server, at the address the rule names.
 - **Backups are sealed in Rust**: PBKDF2-HMAC-SHA256 (600,000 rounds) into AES-256-GCM, fresh salt and nonce per file. A wrong passphrase or a corrupt file fails on the GCM tag.
-- **Sync is end-to-end encrypted.** The storage provider sees ciphertext and opaque object names. Private key bodies and the SSH assistant provider with its API key share the same opt-in switch. A previously enabled switch now covers both.
+- **Sync is end-to-end encrypted.** The storage provider sees ciphertext and opaque object names. Private key bodies and the shared SSH and RDP assistant provider with its API key share the same opt-in switch. A previously enabled switch now covers both.
 - **Updates are signed** (minisign, key built into the app) and install only when you start them.
 - **No telemetry.** Network traffic is what you ask for, plus the update check.
 - **The webview reaches the OS only through registered Tauri commands.**
 
 ## SSH assistant
+
+Provider setup, transfer and renderer boundaries also apply to RDP.
 
 - **Opt-in egress.** Only native List models or More contacts the provider
   before Send. Each requests one catalog page at the chosen API root, without
@@ -72,6 +74,39 @@ Until `1.0.0`, only the latest minor gets security fixes.
   and exact blocks are not isolation: another command, directory or program
   may have the same effect. Use a restricted account. Stop can fail, children
   can escape and reported results depend on the remote server.
+
+## RDP assistant
+
+- **Screen consent.** In every mode the first Send needs native approval for
+  ongoing screen sharing, including later messages. Verify the target,
+  certificate fingerprint, provider and model. Image support is your declaration,
+  not a probe. A negative catalog result or image rejection blocks RDP use,
+  but a mistaken confirmation can expose tools to a text-only endpoint.
+  Continue and mode changes require fresh consent before sharing again.
+- **What leaves the device.** The provider receives messages, retained context,
+  instructions, tool definitions, calls and results, including pasted or typed text and
+  the latest task screenshot when available. Screenshots can contain secrets.
+  The assistant keeps pixels in memory, not chat history, logs, files, backups
+  or sync. It drops the image on replacement, pause, revocation or task end.
+  In-flight copies can outlive Stop. Providers may retain data and charge for
+  requests already admitted.
+- **Control.** Read allows screenshots only. Ask requires native approval per
+  action. YOLO requires a typed target and acceptance of responsibility, then
+  skips action prompts across messages. Untrusted screen content or forged
+  Sends can trigger destructive actions with the remote user's rights. Pause
+  and Stop revoke sharing, not YOLO or committed input. Use Exit YOLO or End
+  chat. There are no assistant tools to use saved passwords, transfer files
+  or read either clipboard.
+- **Clipboard.** Local sharing pauses both ways from Start chat to End chat,
+  even after Stop. If outbound sharing is enabled, an approved or YOLO paste
+  offers only its own Unicode text. It replaces the remote clipboard. Programs
+  there can read and retain the text. Pasted lines can run commands. Already
+  cached data can still appear on screen. After an offer, local data stays
+  blocked until the remote accepts a fresh normal list after End chat. Even a
+  delayed Paste can then fetch local data: requests identify only the format.
+- **Renderer boundary.** Rust checks assistant permissions even for direct IPC.
+  The separate manual `rdp_input` and `rdp_snapshot` commands cannot distinguish
+  a person from a compromised renderer. Assistant consent does not secure them.
 
 ## What Tervia cannot promise
 

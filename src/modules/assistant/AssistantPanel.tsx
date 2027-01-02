@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Paperclip, X } from "lucide-react";
+import { ClipboardMinus, Eye, Paperclip, X } from "lucide-react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -20,16 +20,24 @@ import { IS_LINUX } from "@/lib/platform";
 import { cn } from "@/lib/utils";
 import { useFloatStore } from "@/modules/panes/floatStore";
 import type { Chat, Mode } from "./bridge";
-import { displayText, formatProvider, formatTarget, pasteFiles, webKitPaste } from "./composer";
+import {
+  displayText,
+  formatProvider,
+  formatTarget,
+  modeNames,
+  pasteFiles,
+  webKitPaste,
+} from "./composer";
 import { Conversation } from "./Conversation";
-import { canCompose, inFlight } from "./lifecycle";
+import { assistantTitle, canCompose, inFlight } from "./lifecycle";
 import { RulesDialog } from "./RulesDialog";
 import { assistant } from "./assistantRuntime";
 
 const { store } = assistant;
-const modeNames = { read: "Read", ask: "Ask", auto: "Auto", yolo: "YOLO" };
+const clipboardNotice = "Local clipboard sharing paused until End chat";
 
 function Setup() {
+  const rdp = useStore(store, (s) => s.rdp);
   const config = useStore(store, (s) => s.config);
   const busy = useStore(store, (s) => s.busy);
   const eligible = useStore(store, (s) => s.eligible);
@@ -42,10 +50,17 @@ function Setup() {
   const initialize = config.state === "setup" || config.state === "locked";
   return (
     <div className="min-h-0 space-y-3 overflow-y-auto p-2 select-text">
-      <p>
-        Connect a provider to investigate the selected SSH terminal. No local commands or typing
-        into the terminal.
-      </p>
+      {rdp ? (
+        <p>
+          Use a model that accepts images. You approve screen sharing in a native window before the
+          first screenshot.
+        </p>
+      ) : (
+        <p>
+          Connect a provider to investigate the selected SSH terminal. No local commands or typing
+          into the terminal.
+        </p>
+      )}
       {config.provider && (
         <p>
           {formatProvider(config.provider)}
@@ -61,12 +76,22 @@ function Setup() {
       {config.state === "locked" && (
         <p role="alert">Policy locked. Reset may remove saved restrictions.</p>
       )}
+      {rdp && (
+        <p>
+          If enabled, local clipboard sharing pauses in both directions from Start chat until End
+          chat, even when the chat is paused or hidden. If your settings allow it, AI paste replaces
+          the remote clipboard with text that remote programs can read. It never reads or changes
+          your local clipboard. Anything already sent or cached remotely can still appear in
+          screenshots. After the remote accepts normal sharing again, even a delayed Paste can fetch
+          your local clipboard.
+        </p>
+      )}
       {config.state === "ready" && (
         <Button size="sm" disabled={!eligible || !!busy} onClick={() => void assistant.open()}>
-          Start SSH chat
+          {rdp ? "Start RDP chat" : "Start SSH chat"}
         </Button>
       )}
-      {!eligible && <p>Select a connected SSH terminal in this window.</p>}
+      {!eligible && <p>Select a connected {rdp ? "RDP pane" : "SSH terminal"} in this window.</p>}
       <div className="flex flex-wrap gap-1">
         <Button
           size="xs"
@@ -96,18 +121,21 @@ function Setup() {
         with authentication. You can enter a model manually. Effort can increase latency and cost.
       </p>
       <p>
-        Send may share messages, history, instructions, tools, commands, paths, IDs, results and
-        reviewed attachments. The provider may retain or reuse them beyond revocation and charge for
-        cache writes. Cache hits and savings are not guaranteed.
+        Send may share messages, history, instructions, tools,{" "}
+        {rdp ? "results and screenshots" : "commands, paths, IDs, results and reviewed attachments"}
+        . The provider may retain or reuse them beyond revocation and charge for cache writes. Cache
+        hits and savings are not guaranteed.
       </p>
       <p>
-        Sharing lasts across messages. A compromised window could spend and execute allowed commands
+        Sharing lasts across messages. A compromised window could spend and{" "}
+        {rdp ? "share screenshots and control the desktop in YOLO" : "execute allowed commands"}{" "}
         even after long inactivity. There is no task time or cost cap.
       </p>
     </div>
   );
 }
 function Composer({ chat }: { chat: Chat }) {
+  const rdp = chat.target.kind === "rdp";
   const text = useStore(store, (s) => s.text);
   const images = useStore(store, (s) => s.images);
   const include = useStore(store, (s) => s.includeTerminal);
@@ -135,16 +163,18 @@ function Composer({ chat }: { chat: Chat }) {
               });
             }}
           >
-            {Object.entries(modeNames).map(([id, label]) => (
-              <option key={id} value={id}>
-                {label}
-              </option>
-            ))}
+            {Object.entries(modeNames)
+              .filter(([id]) => !rdp || id !== "auto")
+              .map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
           </select>
         </label>
-        <RulesDialog chat={chat} disabled={busy} />
+        {!rdp && <RulesDialog chat={chat} disabled={busy} />}
       </div>
-      {!!images.length && (
+      {!rdp && !!images.length && (
         <div className="flex gap-1 overflow-x-auto">
           {images.map((image, i) => (
             <div key={image.id} className="flex shrink-0 items-center gap-1 rounded border">
@@ -168,16 +198,17 @@ function Composer({ chat }: { chat: Chat }) {
       )}
       <Textarea
         ref={area}
-        aria-label="Message for SSH assistant"
+        aria-label={rdp ? "Message for RDP assistant" : "Message for SSH assistant"}
         rows={2}
         spellCheck={false}
         autoComplete="off"
-        placeholder="Message or paste/drop PNG or JPEG"
+        placeholder={rdp ? "Ask about this desktop" : "Message or paste/drop PNG or JPEG"}
         className="max-h-24 min-h-10 rounded-md p-1.5 text-xs md:text-xs"
         value={text}
         readOnly={!ready}
         onChange={(e) => assistant.edit({ text: e.target.value })}
         onPaste={(e) => {
+          if (rdp) return;
           const files = Array.from(e.clipboardData.files);
           const plain = e.clipboardData.getData("text/plain");
           if (!files.length && plain) return;
@@ -203,25 +234,29 @@ function Composer({ chat }: { chat: Chat }) {
         }}
       />
       <div className="flex flex-wrap items-center gap-1">
-        <Button
-          size="icon-xs"
-          variant="outline"
-          aria-label="Attach PNG or JPEG images"
-          title="Attach PNG or JPEG images"
-          disabled={!ready}
-          onClick={() => void assistant.images("pick")}
-        >
-          <Paperclip />
-        </Button>
-        <label className="flex min-h-6 cursor-pointer items-center gap-1">
-          <input
-            type="checkbox"
-            checked={include}
-            disabled={!ready}
-            onChange={(e) => assistant.edit({ includeTerminal: e.target.checked })}
-          />
-          Include terminal
-        </label>
+        {!rdp && (
+          <>
+            <Button
+              size="icon-xs"
+              variant="outline"
+              aria-label="Attach PNG or JPEG images"
+              title="Attach PNG or JPEG images"
+              disabled={!ready}
+              onClick={() => void assistant.images("pick")}
+            >
+              <Paperclip />
+            </Button>
+            <label className="flex min-h-6 cursor-pointer items-center gap-1">
+              <input
+                type="checkbox"
+                checked={include}
+                disabled={!ready}
+                onChange={(e) => assistant.edit({ includeTerminal: e.target.checked })}
+              />
+              Include terminal
+            </label>
+          </>
+        )}
         <Button
           className="ml-auto"
           size="xs"
@@ -234,7 +269,7 @@ function Composer({ chat }: { chat: Chat }) {
           Send
         </Button>
       </div>
-      {(include || images.length > 0) && (
+      {!rdp && (include || images.length > 0) && (
         <p>
           Add a message. Review before Send. Images repeat within this task. Terminal excerpt only
           on tool request.
@@ -256,6 +291,7 @@ function Controls() {
   const job = useStore(store, (s) => s.job ?? s.recovery?.job);
   const pendingJob = useStore(store, (s) => !!s.pendingJobId);
   const target = chat?.target ?? recovery?.target;
+  const rdp = chat?.target.kind === "rdp";
   const high = chat?.mode === "yolo" || chat?.pendingMode === "yolo";
   if (!target) return null;
   return (
@@ -318,14 +354,20 @@ function Controls() {
               Pause
             </Button>
           )}
-          <Button size="xs" variant="outline" onClick={() => void assistant.task("cancel")}>
-            Cancel
-          </Button>
+          {!rdp && (
+            <Button size="xs" variant="outline" onClick={() => void assistant.task("cancel")}>
+              Cancel
+            </Button>
+          )}
         </>
       )}
       {chat && (chat.sharing || pending) && (
-        <Button size="xs" variant="outline" onClick={() => void assistant.endSharing()}>
-          End sharing
+        <Button
+          size="xs"
+          variant={rdp ? "destructive" : "outline"}
+          onClick={() => void assistant.endSharing()}
+        >
+          {rdp ? "Stop" : "End sharing"}
         </Button>
       )}
       {job && (
@@ -358,11 +400,14 @@ function Disposal() {
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Close SSH assistant?</AlertDialogTitle>
+          <AlertDialogTitle>
+            Close {target?.kind === "rdp" ? "RDP" : "SSH"} assistant?
+          </AlertDialogTitle>
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            {target && formatTarget(target)}: closing discards this chat and ends sharing. Tervia
-            will try to stop its remote job first. The command or its children may keep running.
-            Check the host.
+            {target && formatTarget(target)}: closing discards this chat and ends sharing.{" "}
+            {target?.kind === "rdp"
+              ? "The clipboard returns to its configured directions."
+              : "Tervia will try to stop its remote job first. The command or its children may keep running. Check the host."}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -376,8 +421,61 @@ function Disposal() {
   );
 }
 
-export function AssistantStatus({ leafId }: { leafId: number | null }) {
+export function RdpSharingBadge({ leafId }: { leafId: number }) {
+  const sharing = useStore(store, ({ chat }) =>
+    chat?.target.kind === "rdp" && chat.target.leafId === leafId ? chat.sharing : null,
+  );
+  const yolo = useStore(
+    store,
+    ({ chat }) => chat?.target.leafId === leafId && chat.mode === "yolo",
+  );
+  const paused = useStore(store, (s) => s.chat?.target.leafId === leafId && s.clipboardPaused);
+  if (sharing === null) return null;
+  const label = "AI can see this desktop";
+  return (
+    <>
+      {sharing && (
+        <span
+          role="status"
+          aria-label={label}
+          title={label}
+          className="bg-primary text-primary-foreground flex shrink-0 items-center gap-1 rounded px-1 text-xs font-medium"
+        >
+          <Eye size={14} aria-hidden />
+          <span className="@max-[22rem]:hidden">{label}</span>
+          <span className="hidden @max-[22rem]:inline">AI</span>
+        </span>
+      )}
+      {yolo && (
+        <strong
+          role="status"
+          aria-label="YOLO: actions run without prompts"
+          title="YOLO: actions run without prompts"
+          className="border-destructive text-foreground shrink-0 rounded border px-1 text-xs"
+        >
+          YOLO
+        </strong>
+      )}
+      {paused && (
+        <span
+          role="status"
+          title={clipboardNotice}
+          aria-label={clipboardNotice}
+          className="text-foreground flex shrink-0 items-center gap-1 text-xs"
+        >
+          <ClipboardMinus size={14} aria-hidden />
+          <span className="@max-[38rem]:hidden">{clipboardNotice}</span>
+          <span className="@max-[25rem]:hidden @min-[38rem]:hidden">Paused</span>
+        </span>
+      )}
+    </>
+  );
+}
+
+export function AssistantStatus({ leafId, rdp = false }: { leafId: number | null; rdp?: boolean }) {
+  const title = useStore(store, assistantTitle);
   const floating = useFloatStore((s) => leafId !== null && s.floating.has(leafId));
+  const reservingFit = useStore(store, (s) => s.reservingFit);
   const visible = useStore(store, (s) => s.visible);
   const chat = useStore(store, (s) => s.chat);
   const recovery = useStore(store, (s) => s.recovery);
@@ -387,8 +485,8 @@ export function AssistantStatus({ leafId }: { leafId: number | null }) {
   const eligible = useStore(store, (s) => s.eligible);
   const disposing = useStore(store, (s) => s.disposing);
   useLayoutEffect(() => {
-    void assistant.navigate(floating ? null : leafId);
-  }, [leafId, floating]);
+    void assistant.navigate(floating ? null : leafId, rdp);
+  }, [leafId, floating, rdp]);
   useEffect(() => {
     void assistant.refresh();
     const hidden = () => {
@@ -431,11 +529,16 @@ export function AssistantStatus({ leafId }: { leafId: number | null }) {
       void assistant.close();
     };
   }, []);
-  if (!chat && !visible && !recovery && !eligible && !disposing && !error) return null;
+  const placeholder = !chat && !visible && !recovery && !eligible && !disposing && !error;
+  if (placeholder && !reservingFit) return null;
   return (
     <div
       data-assistant=""
-      className="bg-card flex max-h-[52%] shrink-0 flex-col border-t text-xs [overflow-wrap:anywhere]"
+      inert={placeholder}
+      className={cn(
+        "bg-card flex max-h-[52%] shrink-0 flex-col border-t text-xs [overflow-wrap:anywhere]",
+        placeholder && "invisible",
+      )}
     >
       <div className="flex shrink-0 flex-wrap items-center gap-1 px-2 py-1">
         <Button
@@ -444,7 +547,7 @@ export function AssistantStatus({ leafId }: { leafId: number | null }) {
           aria-expanded={visible}
           onClick={() => (visible ? assistant.hide() : void assistant.show())}
         >
-          {visible ? "Hide assistant" : "SSH assistant"}
+          {visible ? "Hide assistant" : title}
         </Button>
         <Controls />
         {disposing && <span role="status">Stopping and closing…</span>}
@@ -472,6 +575,9 @@ export function AssistantPanel({
   collapsed: boolean;
 }) {
   const chat = useStore(store, (s) => s.chat);
+  const title = useStore(store, assistantTitle);
+  const rdp = chat?.target.kind === "rdp";
+  const clipboardPaused = useStore(store, (s) => s.clipboardPaused);
   const provider = useStore(store, (s) => s.config?.provider);
   const error = useStore(store, (s) => s.error);
   const busy = useStore(store, (s) => s.busy);
@@ -512,16 +618,16 @@ export function AssistantPanel({
     <aside
       ref={panel}
       data-assistant=""
-      aria-label="SSH assistant"
+      aria-label={title}
       className="bg-background tervia-glass-panel flex h-full min-h-0 flex-col overflow-hidden rounded-md border text-xs [overflow-wrap:anywhere]"
     >
       <div className="flex h-8 shrink-0 items-center gap-1 px-2">
         {controls}
-        <strong className="min-w-0 flex-1 truncate">SSH assistant</strong>
+        <strong className="min-w-0 flex-1 truncate">{title}</strong>
         <Button
           size="icon-xs"
           variant="ghost"
-          aria-label="Hide SSH assistant"
+          aria-label={`Hide ${title}`}
           onClick={assistant.hide}
         >
           <X />
@@ -549,7 +655,8 @@ export function AssistantPanel({
                     <summary className="cursor-pointer truncate" title={formatTarget(chat.target)}>
                       {modeNames[chat.mode]} · {formatTarget(chat.target)}
                     </summary>
-                    {formatTarget(chat.target)} · Terminal {chat.target.leafId}
+                    {formatTarget(chat.target)} · {rdp ? "Desktop" : "Terminal"}{" "}
+                    {chat.target.leafId}
                     <br />
                     {displayText(chat.target.fingerprint)}
                     {provider && (
@@ -557,19 +664,29 @@ export function AssistantPanel({
                         {formatProvider(provider)} · {displayText(provider.baseUrl)}
                       </p>
                     )}
-                    <p>
-                      Sharing {chat.sharing ? "on" : "off"} · Saved mode: {modeNames[chat.base]}.
-                      End chat discards the draft and history. Stop can fail. Hide keeps the chat
-                      and running job.
-                    </p>
+                    {rdp ? (
+                      <p>
+                        Stop ends sharing and cancels unsent input. It cannot undo committed input.
+                        End chat discards the draft and history and restores clipboard settings.
+                      </p>
+                    ) : (
+                      <p>
+                        Sharing {chat.sharing ? "on" : "off"} · Saved mode: {modeNames[chat.base]}.
+                        End chat discards the draft and history. Stop can fail. Hide keeps the chat
+                        and running job.
+                      </p>
+                    )}
                   </details>
                   <Button size="xs" variant="outline" onClick={() => void assistant.endChat()}>
                     End chat
                   </Button>
                 </div>
+                {clipboardPaused && <p>{clipboardNotice}</p>}
                 {chat.mode === "yolo" && (
                   <strong className="text-destructive">
-                    YOLO: full account authority across messages. No command prompts.
+                    {rdp
+                      ? "YOLO: actions run without prompts. Pause and Stop do not exit YOLO."
+                      : "YOLO: full account authority across messages. No command prompts."}
                   </strong>
                 )}
                 {chat.pendingMode && (
@@ -579,7 +696,9 @@ export function AssistantPanel({
                   <p role="status">
                     {eligible
                       ? "Resume view, then Continue to restart paused work."
-                      : "Return to the original SSH terminal to resume."}
+                      : rdp
+                        ? "Return to the original RDP pane to resume."
+                        : "Return to the original SSH terminal to resume."}
                   </p>
                 )}
               </div>

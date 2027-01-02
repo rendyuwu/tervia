@@ -50,6 +50,20 @@ pub struct Provider {
 }
 
 impl Provider {
+    pub(super) fn model_key(&self) -> impl Fn(&str) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut root = DefaultHasher::new();
+        (
+            self.protocol == Protocol::Openai,
+            self.endpoint("models").ok(),
+        )
+            .hash(&mut root);
+        move |model| {
+            let mut h = root.clone();
+            model.hash(&mut h);
+            h.finish()
+        }
+    }
     pub(super) fn endpoint(&self, route: &str) -> Result<url::Url, ()> {
         let raw = &self.base_url;
         if !policy::safe(raw)

@@ -3,7 +3,7 @@
  * their owner: a trust prompt, a held key, and a Test probe.
  * Run: `pnpm verify rdp-lifetime`.
  *
- * Source text, not imports, and for the same reason `toast-verify.ts` gives:
+ * Except for dial release, use source text, as `toast-verify.ts` does:
  * these live inside a React component's effects and event handlers, and there is
  * no DOM or renderer in this suite to drive them through. What is checkable
  * without one is the STRUCTURE, and structure is exactly what all three
@@ -97,6 +97,8 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { setImmediate as turn } from "node:timers/promises";
+import { closeRdpPane } from "@/modules/rdp/RdpPane";
 import { stripComments, stripperSelfTest } from "./lib/source";
 import { guardAt, guardAtSelfTest, scopeOf } from "./lib/scope";
 
@@ -263,7 +265,22 @@ console.log("[0] the helpers the checks below depend on");
 }
 
 // ---------------------------------------------------------------------------
-console.log("\n[1] a certificate prompt raised after the teardown is ANSWERED");
+console.log("\n[1] initial fit and the lifetime of the connection attempt");
+{
+  const dial = between(paneSrc, 'fitRef.current = row.sizeMode === "fit"', "await openRdp(");
+  const reserve = dial.indexOf("flushSync(claim.reserveFit)");
+  const measure = dial.indexOf("getBoundingClientRect()");
+  check(
+    "only a main fit attempt commits the assistant strip before measuring the initial desktop",
+    reserve >= 0 &&
+      enclosingGuard(dial, "flushSync(claim.reserveFit)") === "fitRef.current && claim" &&
+      reserve < measure &&
+      dial.slice(reserve, measure).includes("if (!alive) return;") &&
+      measure < dial.indexOf("fitDesktopSize(") &&
+      dial.indexOf("fitDesktopSize(") < dial.indexOf("lastFitRef.current = openSize") &&
+      dial.indexOf("lastFitRef.current = openSize") < dial.indexOf("await rdpOpenInput("),
+  );
+}
 {
   const handler = between(paneSrc, "onCertPrompt: (prompt) => {", "onResize:");
   check("the cert-prompt handler was found", handler.length > 100, handler.length);
@@ -302,6 +319,34 @@ console.log("\n[1] a certificate prompt raised after the teardown is ANSWERED");
       teardown,
     ),
   );
+  check(
+    "teardown closes the session with its dial",
+    teardown.includes("closeRdpPane(session, releaseDial)") && !teardown.includes("releaseDial()"),
+  );
+}
+{
+  let releases = 0;
+  closeRdpPane(null, () => releases++);
+  check("a pending open releases the dial synchronously", releases === 1);
+}
+for (const outcome of ["success", "failure"]) {
+  const order: string[] = [];
+  let settle!: () => void;
+  const session = {
+    async close() {
+      order.push("close");
+      await new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      if (outcome === "failure") throw new Error("write failed");
+    },
+  };
+  closeRdpPane(session, () => order.push("release"));
+  await turn();
+  check(`hold the dial until close settles (${outcome})`, order.join() === "close", order);
+  settle();
+  await turn();
+  check(`release once after close (${outcome})`, order.join() === "close,release", order);
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +358,54 @@ console.log("\n[2] every held set the pane keeps is released on blur");
   check("the pane's held sets were found", held.length >= 3, held);
   check("including one for keys with no scancode", held.includes("heldUnicode"), held);
 
+  const queue = between(
+    paneSrc,
+    "const queueInput = useCallback(",
+    "const queueInputNow = useCallback(",
+  );
+  check(
+    "manual input requests a pause before frame batching, not on retry",
+    queue.includes("assistant.manualInput(") &&
+      queue.indexOf("assistant.manualInput(") < queue.indexOf("requestAnimationFrame(") &&
+      count(paneSrc, /assistant\.manualInput\(/g) === 1,
+  );
+  const hover = between(paneSrc, "onPointerMove=", "onPointerUp=");
+  const up = between(paneSrc, "onPointerUp=", "onWheel=");
+  check(
+    "passive motion must pass the review guard before reaching either input path",
+    hover.includes("heldButtons.current.size === 0") &&
+      hover.includes("assistant.allowHover(") &&
+      hover.indexOf("assistant.allowHover(") < hover.indexOf("queueInput("),
+  );
+  check(
+    "a release without a pane press cannot queue a final move",
+    enclosingGuard(up, "const point = mapPoint(") === "heldButtons.current.delete(e.button)" &&
+      enclosingGuard(up, 'queueInput({ kind: "mouseUp"') ===
+        "heldButtons.current.delete(e.button)" &&
+      up.includes('kind: "mouseMove"') &&
+      up.indexOf('kind: "mouseMove"') < up.indexOf('kind: "mouseUp"'),
+  );
+  const wheel = between(paneSrc, "onWheel=", "onContextMenu=");
+  const move = wheel.indexOf('queueInput({ kind: "mouseMove", x: point.x, y: point.y })');
+  check(
+    "a wheel targets the current pixel before either axis, even when review suppressed hover",
+    !wheel.includes("allowHover") &&
+      wheel.includes("const point = mapPoint(e.clientX, e.clientY)") &&
+      move >= 0 &&
+      move === wheel.indexOf("queueInput(") &&
+      count(wheel, /queueInput\(/g) === 3 &&
+      wheel.includes(
+        'if (vertical) queueInput({ kind: "wheel", vertical: true, delta: vertical })',
+      ) &&
+      wheel.includes(
+        'if (horizontal) queueInput({ kind: "wheel", vertical: false, delta: horizontal })',
+      ),
+  );
+  check(
+    "zero deltas and unmappable positions send neither a move nor a notch",
+    wheel.slice(0, move).includes("if (!vertical && !horizontal) return;") &&
+      wheel.slice(0, move).includes("if (!point) return;"),
+  );
   const releaseAll = between(
     paneSrc,
     "const releaseAll = useCallback(() => {",

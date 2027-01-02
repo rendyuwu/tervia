@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { markDirty } from "@/lib/dirtySink";
+import type { RdpInputEvent, RdpSession } from "@/modules/rdp/bridge";
 import type {
   AssistantApi,
   Binding,
@@ -12,12 +13,14 @@ import type {
   Job,
   Mode,
   Preview,
+  RdpBinding,
   Rule,
   Scope,
+  SshBinding,
   Status,
   Task,
 } from "./bridge";
-import { errorMessage } from "./composer";
+import { errorMessage, messages } from "./composer";
 import { append, discardPartial, type History } from "./history";
 
 type Draft = { text: string; includeTerminal: boolean };
@@ -43,9 +46,13 @@ type State = Draft &
     sending: boolean;
     suspended: boolean;
     eligible: boolean;
+    reservingFit: boolean;
+    rdp: boolean;
+    clipboardPaused: boolean;
   };
 const empty = {
   chat: null,
+  clipboardPaused: false,
   task: null,
   taskId: null,
   job: null,
@@ -71,6 +78,9 @@ function recovery(status: Status | null): Recovery | null {
     ? { ...scope(status), target: status.target, job: metadata(status.job) }
     : null;
 }
+export function assistantTitle(s: State) {
+  return (s.chat ? s.chat.target.kind === "rdp" : s.rdp) ? "RDP assistant" : "SSH assistant";
+}
 export function inFlight(s: State) {
   return s.sending || (!!s.task && s.task.phase !== "done" && s.task.phase !== "cancelled");
 }
@@ -92,7 +102,7 @@ export function canCompose(s: State) {
 
 export function createAssistant(
   api: AssistantApi,
-  bindingFor: (leaf: number) => Binding | undefined,
+  sshBinding: (leaf: number) => SshBinding | undefined,
   focused: () => boolean,
   overComposer: (drop: Drop) => boolean = () => false,
 ) {
@@ -103,6 +113,8 @@ export function createAssistant(
     visible: false,
     error: null,
     eligible: false,
+    reservingFit: false,
+    rdp: false,
     guardTarget: null,
     disposing: false,
     compact: false,
@@ -116,11 +128,19 @@ export function createAssistant(
     ordinal = 0;
   let reading: AbortController | undefined;
   let reserved: (Draft & { revision: number }) | undefined;
+  let pauseRequested: string | null = null;
+  let reviewingTask = false;
+  let hover: "returning" | { x: number; y: number } | null = null;
   let channelRevision = 0;
   let statusRequest = 0;
+  type Pane = { claim?: RdpBinding; clipboard: boolean; reservingFit?: boolean };
+  const panes = new Map<number, Pane>();
+  const selected = (rdp = get().rdp) =>
+    active === null ? undefined : rdp ? panes.get(active)?.claim : sshBinding(active);
   const current = () => {
     if (!owner) return false;
-    const live = bindingFor(owner.leafId);
+    if (owner.kind === "rdp") return panes.get(owner.leafId)?.claim === owner;
+    const live = sshBinding(owner.leafId);
     return (
       live?.binding === owner.binding &&
       live.sessionId === owner.sessionId &&
@@ -128,18 +148,77 @@ export function createAssistant(
       live.leafId === owner.leafId
     );
   };
-  const eligible = () =>
-    active !== null && !!bindingFor(active) && (!owner || (owner.leafId === active && !!current()));
+  const eligible = (rdp = get().rdp) =>
+    owner
+      ? owner.leafId === active && (owner.kind === "rdp") === rdp && current()
+      : !!selected(rdp);
+  const selection = (rdp = get().rdp) => ({
+    eligible: eligible(rdp),
+    reservingFit: rdp && active !== null && !!panes.get(active)?.reservingFit,
+  });
+  function rdpAttempt(leafId: number) {
+    const pane: Pane = { clipboard: false };
+    let connected = false;
+    let reply: Pick<RdpSession, "id" | "binding"> | undefined;
+    const changed = () => {
+      if (owner?.kind === "rdp" && owner.leafId === leafId && !current()) void close();
+      else if (active === leafId && get().rdp) set(selection());
+    };
+    panes.set(leafId, pane);
+    changed();
+    const publish = () => {
+      if (!connected || !reply?.binding || panes.get(leafId) !== pane || pane.claim) return;
+      pane.reservingFit = false;
+      pane.claim = { kind: "rdp", leafId, sessionId: reply.id, binding: reply.binding };
+      changed();
+    };
+    const dispose = () => {
+      if (panes.get(leafId) !== pane) return;
+      panes.delete(leafId);
+      changed();
+    };
+    return {
+      reserveFit() {
+        if (panes.get(leafId) !== pane) return;
+        pane.reservingFit = true;
+        changed();
+      },
+      connected() {
+        connected = true;
+        publish();
+      },
+      opened(session: Pick<RdpSession, "id" | "binding">, clipboard: boolean) {
+        if (!session.binding) return dispose();
+        reply = session;
+        pane.clipboard = clipboard;
+        publish();
+      },
+      dispose,
+    };
+  }
   const fail = (error: unknown, invalid?: string) => set({ error: errorMessage(error, invalid) });
+  function setupError(rdp: boolean) {
+    const s = get();
+    const fromRdp = s.chat ? s.chat.target.kind === "rdp" : s.rdp;
+    if (fromRdp === rdp) return s.error;
+    return s.error === messages.disconnected ||
+      s.error === messages.provider ||
+      s.error === messages.providerAuth
+      ? null
+      : s.error;
+  }
   const reset = () => {
     epoch++;
     statusRequest++;
     seq = -1;
     ordinal = 0;
+    pauseRequested = null;
+    reviewingTask = false;
+    hover = null;
     reserved = undefined;
     owner = undefined;
     reading?.abort();
-    set({ ...empty, eligible: eligible() });
+    set({ ...empty, ...selection(), error: setupError(get().rdp) });
   };
   async function refresh(revoked = false) {
     const expected = get().pendingJobId;
@@ -183,6 +262,19 @@ export function createAssistant(
   }
   async function close() {
     const { chat, job } = get();
+    // Keep the pane indicators and Stop until Rust confirms the chat is gone.
+    if (chat?.target.kind === "rdp" && current()) {
+      if (get().busy === "Closing chat") return;
+      const token = epoch;
+      set({ busy: "Closing chat" });
+      try {
+        await api.close(chat.chatId);
+        if (token === epoch) reset();
+      } catch (error) {
+        if (token === epoch) set({ busy: null, error: errorMessage(error) });
+      }
+      return;
+    }
     if (chat && job?.state === "running")
       set({ recovery: { ...scope(chat), target: chat.target, job } });
     reset();
@@ -218,7 +310,7 @@ export function createAssistant(
         await close();
       }
     } finally {
-      if (valid()) set({ busy: null });
+      if (valid() && get().busy === name) set({ busy: null });
     }
   }
   async function show() {
@@ -243,7 +335,7 @@ export function createAssistant(
     set({
       config: null,
       busy: "Loading setup",
-      error: "SSH assistant provider changed. Review setup before starting a new chat.",
+      error: "Assistant provider changed. Review setup before starting a new chat.",
     });
     const control = refresh();
     try {
@@ -260,7 +352,7 @@ export function createAssistant(
     const { config, chat, busy } = get();
     if (!config || busy || get().disposing) return;
     if (chat) await close();
-    if (get().config !== config) return;
+    if (get().config !== config || get().chat) return;
     await run("Review setup", async (valid) => {
       const result = await api.configure({
         expectedGeneration: config.generation,
@@ -273,13 +365,15 @@ export function createAssistant(
     });
   }
   async function open() {
-    const { config, chat, visible, busy } = get();
-    const binding = active === null ? undefined : bindingFor(active);
+    const { config, chat, busy } = get();
+    const binding = selected();
+    const onScreen = () =>
+      get().visible && !get().collapsed && (binding?.kind !== "rdp" || focused());
     if (
       !binding ||
       chat ||
       busy ||
-      !visible ||
+      !onScreen() ||
       get().disposing ||
       config?.state !== "ready" ||
       !config.generation
@@ -297,7 +391,7 @@ export function createAssistant(
             status === undefined ||
             status?.job?.state === "running" ||
             !eligible() ||
-            !get().visible
+            !onScreen()
           ) {
             owner = undefined;
             if (status?.job?.state === "running")
@@ -308,14 +402,18 @@ export function createAssistant(
             return;
           }
         }
+        // Native suspension or revocation can overtake the Open reply.
+        let early: Event | undefined;
         const result = await api.open({ ...binding, generation }, (event) => {
-          if (valid()) receive(event);
+          if (!valid()) return;
+          if (get().chat) receive(event);
+          else if ("state" in event.data || "error" in event.data) early = event;
         });
         if (
           !valid() ||
-          !current() ||
           !eligible() ||
-          !get().visible ||
+          !onScreen() ||
+          result.target.kind !== binding.kind ||
           result.target.leafId !== binding.leafId
         ) {
           if (valid()) reset();
@@ -324,7 +422,13 @@ export function createAssistant(
         }
         statusRequest++;
         channelRevision = result.revision;
-        set({ chat: result, recovery: null, suspended: result.view !== "active" });
+        set({
+          chat: result,
+          recovery: null,
+          suspended: result.view !== "active",
+          clipboardPaused: binding.kind === "rdp" && !!panes.get(binding.leafId)?.clipboard,
+        });
+        if (early) receive(early);
       } catch (error) {
         if (valid()) owner = undefined;
         throw error;
@@ -336,6 +440,8 @@ export function createAssistant(
     if (
       !old ||
       old.chatId !== chat.chatId ||
+      old.target.kind !== chat.target.kind ||
+      old.target.leafId !== chat.target.leafId ||
       old.revision > chat.revision ||
       old.nextSend > chat.nextSend
     )
@@ -344,9 +450,12 @@ export function createAssistant(
       void close();
       return;
     }
+    if (chat.target.kind === "rdp" && chat.pendingMode === "yolo") hover = "returning";
     set({ chat, suspended: get().suspended || chat.view !== "active" });
   }
+  let viewEpoch = 0;
   async function suspend() {
+    viewEpoch++;
     const { chat, suspended } = get();
     if (!chat && owner) {
       reset();
@@ -357,7 +466,8 @@ export function createAssistant(
     reading?.abort();
     const token = epoch;
     try {
-      update(await api.view({ ...scope(chat), ...owner, action: "suspend" }));
+      const result = await api.view({ ...scope(chat), ...owner, action: "suspend" });
+      if (epoch === token && current()) update(result);
     } catch (error) {
       if (epoch !== token) return;
       const status = await refresh();
@@ -367,9 +477,9 @@ export function createAssistant(
       await close();
     }
   }
-  async function navigate(leaf: number | null) {
+  async function navigate(leaf: number | null, rdp = false) {
     active = leaf;
-    set({ eligible: eligible() });
+    set({ rdp, ...selection(rdp), error: get().chat ? get().error : setupError(rdp) });
     if (!owner) return;
     if (!current() || (!get().chat && !eligible())) await close();
     else if (!eligible()) await suspend();
@@ -387,12 +497,21 @@ export function createAssistant(
     )
       return;
     const binding = owner;
+    const token = viewEpoch;
     await run("Restoring view", async (valid) => {
       const result = await api.view({ ...scope(chat), ...binding, action: "resume" });
-      if (!valid() || result.revision < (get().chat?.revision ?? Infinity)) return;
+      if (!valid() || !current()) return;
       update(result);
-      set({ suspended: result.view !== "active" });
-      if (!eligible() || !get().visible || get().collapsed) await suspend();
+      if (get().chat !== result || result.view !== "active") return;
+      set({ suspended: false });
+      if (
+        token !== viewEpoch ||
+        !eligible() ||
+        !get().visible ||
+        get().collapsed ||
+        (binding.kind === "rdp" && !focused())
+      )
+        await suspend();
     });
   }
   function hide() {
@@ -411,13 +530,15 @@ export function createAssistant(
   function receive(event: Event) {
     const s = get(),
       { data, taskId } = event;
-    if (
-      !s.chat ||
-      event.chatId !== s.chat.chatId ||
-      event.seq <= seq ||
-      event.revision < channelRevision
-    )
+    if (!s.chat || event.chatId !== s.chat.chatId || event.seq <= seq) return;
+    // A write can settle under another task or after a mode reply. It grants no authority.
+    if ("rdpAction" in data) {
+      if (s.chat.target.kind !== "rdp") return;
+      seq = event.seq;
+      set(append(s, data));
       return;
+    }
+    if (event.revision < channelRevision) return;
     seq = event.seq;
     channelRevision = event.revision;
     // A command reply can overtake ordered checkpoint events, but cannot restore older authority.
@@ -440,7 +561,8 @@ export function createAssistant(
     }
     if (event.revision > s.chat.revision) return;
     if ("drop" in data) {
-      if (overComposer(data.drop)) void images({ drop: { offer: data.drop.offer } });
+      if (s.chat.target.kind !== "rdp" && overComposer(data.drop))
+        void images({ drop: { offer: data.drop.offer } });
       return;
     }
     if ("error" in data) {
@@ -454,6 +576,10 @@ export function createAssistant(
     if (!taskId) return;
     if ("task" in data && reserved && taskId !== s.taskId) {
       const draft = reserved;
+      // Rust starts every Send in review, but an existing screen grant skips the window.
+      reviewingTask =
+        s.chat.target.kind === "rdp" && data.task.phase === "review" && !s.chat.sharing;
+      if (reviewingTask) hover = "returning";
       reserved = undefined;
       ordinal = 0;
       // Rust rejects Send over a live job. An admitted task cannot inherit a pending call.
@@ -468,6 +594,9 @@ export function createAssistant(
     }
     if (taskId !== s.taskId || !inFlight(s) || reserved) return;
     if ("task" in data) {
+      reviewingTask = s.chat.target.kind === "rdp" && data.task.phase === "review";
+      if (reviewingTask) hover = "returning";
+      if (data.task.phase === "paused") pauseRequested = null;
       const interrupted =
         s.task?.phase === "stream" &&
         (data.task.phase === "paused" || data.task.phase === "cancelled");
@@ -491,6 +620,7 @@ export function createAssistant(
   async function images(source: ImageAction | ((signal: AbortSignal) => Promise<ImageAction>)) {
     const s = get(),
       chat = s.chat;
+    if (chat?.target.kind === "rdp") return;
     if (!chat || !canCompose(s) || !eligible()) {
       fail({ code: "busy" });
       return;
@@ -523,7 +653,8 @@ export function createAssistant(
     const s = get(),
       chat = s.chat;
     if (!chat || !canCompose(s) || !eligible() || !focused() || !s.text.trim()) return;
-    const draft = { text: s.text, includeTerminal: s.includeTerminal };
+    const rdp = chat.target.kind === "rdp";
+    const draft = { text: s.text, includeTerminal: !rdp && s.includeTerminal };
     reserved = { ...draft, revision: chat.revision };
     set({ sending: true });
     await run("Sending", async (valid) => {
@@ -532,7 +663,7 @@ export function createAssistant(
           ...scope(chat),
           sendSeq: chat.nextSend,
           ...draft,
-          imageIds: s.images.map((i) => i.id),
+          imageIds: rdp ? [] : s.images.map((i) => i.id),
         });
         if (valid()) set({ text: "", includeTerminal: false, images: [] });
       } catch (error) {
@@ -543,6 +674,45 @@ export function createAssistant(
         throw error;
       }
     });
+  }
+  function ownsRdp(leafId: number, sessionId: number) {
+    return owner?.kind === "rdp" && owner.leafId === leafId && owner.sessionId === sessionId;
+  }
+  function allowHover(leafId: number, sessionId: number, x: number, y: number) {
+    if (!ownsRdp(leafId, sessionId)) return true;
+    const s = get();
+    if (
+      (s.sending && !s.chat?.sharing) ||
+      reviewingTask ||
+      s.chat?.pendingMode === "yolo" ||
+      s.busy === "Review permissions" ||
+      !focused()
+    ) {
+      hover = "returning";
+      return false;
+    }
+    // Ignore the exposed button position and up to 7 CSS px of drift, not a timed input blackout.
+    if (hover === "returning") hover = { x, y };
+    if (hover && Math.max(Math.abs(x - hover.x), Math.abs(y - hover.y)) < 8) return false;
+    hover = null;
+    return true;
+  }
+  function manualInput(leafId: number, sessionId: number, kind: RdpInputEvent["kind"]) {
+    if (kind === "releaseAll" || !ownsRdp(leafId, sessionId)) return;
+    hover = null;
+    const s = get();
+    if (
+      !s.chat ||
+      !s.taskId ||
+      pauseRequested === s.taskId ||
+      !inFlight(s) ||
+      s.sending ||
+      s.task?.phase === "paused"
+    )
+      return;
+    pauseRequested = s.taskId;
+    // Rust also pauses at manual input admission, even if this races a revision or the queue is full.
+    void api.task({ ...scope(s.chat), taskId: s.taskId, action: "pause" }).catch(() => {});
   }
   async function task(action: "pause" | "continue" | "cancel") {
     const s = get(),
@@ -561,7 +731,18 @@ export function createAssistant(
         fail(error);
         return refresh();
       }
-    } else await run(action === "pause" ? "Pausing" : "Review Continue", () => api.task(input));
+    } else
+      await run(action === "pause" ? "Pausing" : "Review Continue", async (valid) => {
+        // Continue can return before its review phase reaches the channel.
+        const resuming = action === "continue" && chat.target.kind === "rdp";
+        if (resuming) reviewingTask = true;
+        try {
+          await api.task(input);
+        } catch (error) {
+          if (valid() && resuming && get().task === s.task) reviewingTask = false;
+          throw error;
+        }
+      });
     if (
       action !== "continue" &&
       get().chat?.chatId === chat.chatId &&
@@ -572,30 +753,40 @@ export function createAssistant(
   async function change(value: { mode: Mode } | { rules: Rule[] }) {
     const { chat, suspended } = get();
     if (!chat || !eligible() || suspended) return;
+    if (chat.target.kind === "rdp" && ("rules" in value || value.mode === "auto")) return;
     await run(
       "Review permissions",
       async (valid) => {
+        if (chat.target.kind === "rdp" && "mode" in value && value.mode === "yolo")
+          hover = "returning";
         const result =
           "mode" in value
             ? await api.mode({ ...scope(chat), ...value })
             : await api.rules({ ...scope(chat), ...value });
         if (valid()) update(result);
       },
-      "mode" in value && value.mode === "auto"
-        ? "Auto needs an effective Allow. Check Manage permission rules for blocks and Ask exceptions."
-        : "Invalid permissions. Check the rule paths, arguments and expansion limits.",
+      chat.target.kind === "rdp"
+        ? "Could not change the mode for this desktop."
+        : "mode" in value && value.mode === "auto"
+          ? "Auto needs an effective Allow. Check Manage permission rules for blocks and Ask exceptions."
+          : "Invalid permissions. Check the rule paths, arguments and expansion limits.",
     );
   }
   async function exit() {
     const chat = get().chat;
     if (chat) {
-      await api.exit(chat.chatId).catch(fail);
+      await api.exit(chat.chatId).catch((error) => {
+        if (get().chat?.chatId === chat.chatId) fail(error);
+      });
       if (get().chat?.chatId === chat.chatId) await refresh();
     }
   }
   async function endSharing() {
     const chat = get().chat;
-    if (chat) await api.endSharing(chat.chatId).catch(fail);
+    if (chat)
+      await api.endSharing(chat.chatId).catch((error) => {
+        if (get().chat?.chatId === chat.chatId) fail(error);
+      });
     if (chat && get().chat?.chatId !== chat.chatId) return;
     return refresh();
   }
@@ -693,6 +884,10 @@ export function createAssistant(
     providerChanged,
     refresh,
     navigate,
+    rdpAttempt,
+    manualInput,
+    allowHover,
+    holdsClipboard: ownsRdp,
     suspend,
     resume,
     edit,

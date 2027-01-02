@@ -1,6 +1,9 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-export type Binding = { sessionId: number; shellId: number; leafId: number; binding: string };
+type Claim = { sessionId: number; leafId: number; binding: string };
+export type SshBinding = Claim & { kind?: never; shellId: number };
+export type RdpBinding = Claim & { kind: "rdp" };
+export type Binding = SshBinding | RdpBinding;
 export type Scope = { chatId: string; revision: number };
 export type Provider = {
   protocol: "openai" | "anthropic";
@@ -21,8 +24,17 @@ export type Rule = {
   args: string[][];
   cwd: string;
 };
-export type Mode = "read" | "ask" | "auto" | "yolo";
+type RdpMode = "read" | "ask" | "yolo";
+export type Mode = RdpMode | "auto";
+export type RdpAction = {
+  id: string;
+  ordinal: number;
+  mode: RdpMode;
+  summary: string;
+  status: "captured" | "committed" | "sent" | "notSent" | "uncertain";
+};
 export type Target = {
+  kind?: "rdp";
   host: string;
   port: number;
   user: string;
@@ -104,6 +116,7 @@ export type Event = Scope & {
     | { suggest: string }
     | { error: AssistantError }
     | { call: Call }
+    | { rdpAction: RdpAction }
     | { task: Task }
     | { drop: Drop };
 };

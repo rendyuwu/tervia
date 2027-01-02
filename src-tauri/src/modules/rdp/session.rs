@@ -1,11 +1,15 @@
 //! One RDP session: the connect sequence and the active-stage task.
 
+mod gesture;
+use crate::modules::assistant;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 use ironrdp_cliprdr::backend::ClipboardMessage;
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::connection_activation::{
     ConnectionActivationSequence, ConnectionActivationState,
@@ -201,6 +205,17 @@ struct Shared {
     /// Live desktop size, updated on reactivation.
     dims: Mutex<(u16, u16)>,
     alive: AtomicBool,
+    epoch: AtomicU64,
+    painted: AtomicBool,
+    clipboard: Arc<ClipboardShared>,
+}
+impl Shared {
+    fn deactivate(&self) {
+        assistant::rdp_resize(&self.alive, || {
+            self.painted.store(false, Ordering::Release);
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        });
+    }
 }
 
 pub struct RdpSession {
@@ -209,6 +224,7 @@ pub struct RdpSession {
     /// suppresses no-op transitions, so it must be one long-lived instance per
     /// session rather than rebuilt per command.
     input_tx: mpsc::Sender<SessionOp>,
+    writing: tokio::sync::watch::Sender<bool>,
     /// The active-stage task. Aborted on close.
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Fires when the task exits, by `send` on a normal end or by the sender
@@ -224,18 +240,117 @@ pub struct RdpSession {
     primary: EventSink,
     host: String,
     username: String,
+    domain: Option<String>,
+    peer: std::net::SocketAddr,
+    binding: std::sync::OnceLock<(u64, u64, Uuid)>,
     /// SHA-256 fingerprint the server actually presented. The frontend persists
     /// this on the saved connection and passes it back as
     /// `expectedCertFingerprint` on every later connect.
     fingerprint: String,
     created_at_ms: u64,
-    /// Clipboard state shared with the CLIPRDR backend on the session task.
-    /// Present even when the mode is `Off`, in which case the channel was
-    /// never registered and every path through it short-circuits.
-    clipboard: Arc<ClipboardShared>,
 }
 
 impl RdpSession {
+    pub(super) fn bind(&self, doc: u64, leaf: u64) -> Option<Uuid> {
+        let binding = Uuid::new_v4();
+        self.binding.set((doc, leaf, binding)).ok()?;
+        self.shared.alive.load(Ordering::Acquire).then_some(binding)
+    }
+    pub(crate) fn matches(&self, doc: u64, leaf: u64, binding: Uuid) -> bool {
+        self.shared.alive.load(Ordering::Acquire)
+            && self.binding.get() == Some(&(doc, leaf, binding))
+    }
+    pub(crate) fn owns(&self, alive: &AtomicBool) -> bool {
+        std::ptr::eq(alive, &self.shared.alive)
+    }
+    pub(super) fn revoke(&self) {
+        assistant::revoke_rdp(&self.shared.alive);
+    }
+    pub(crate) fn target(&self, leaf_id: u64) -> Option<assistant::Target> {
+        use crate::modules::ssh::jobs::policy::line;
+        if !line(&self.username) || self.username.trim() != self.username {
+            return None;
+        }
+        let user = match self.domain.as_deref() {
+            Some(d) if !d.is_empty() => {
+                if !line(d) || d.trim() != d || d.contains('\\') {
+                    return None;
+                }
+                format!("{d}\\{}", self.username)
+            }
+            _ => self.username.clone(),
+        };
+        Some(assistant::Target::rdp(
+            self.peer,
+            user,
+            self.fingerprint.clone(),
+            leaf_id,
+        ))
+    }
+    pub(crate) fn clipboard(&self) -> &ClipboardShared {
+        &self.shared.clipboard
+    }
+    pub(crate) fn epoch(&self) -> u64 {
+        self.shared.epoch.load(Ordering::Acquire)
+    }
+    pub(crate) fn capture(&self, epoch: u64) -> Result<assistant::Screen, assistant::Error> {
+        let ready = || {
+            self.shared.alive.load(Ordering::Acquire)
+                && self.shared.painted.load(Ordering::Acquire)
+                && self.epoch() == epoch
+        };
+        let (width, height, bytes) = {
+            let image = self.shared.image.lock_or_recover();
+            if !ready() {
+                return Err(assistant::Error::Stale);
+            }
+            let (w, h) = (image.width(), image.height());
+            (
+                w,
+                h,
+                assistant::images::copy_screen(w, h, image.data())
+                    .map_err(|_| assistant::Error::Capacity)?,
+            )
+        };
+        let image = assistant::images::screenshot(width, height, bytes)
+            .map_err(|_| assistant::Error::Capacity)?;
+        if !ready() {
+            return Err(assistant::Error::Stale);
+        }
+        Ok(assistant::Screen {
+            epoch,
+            width,
+            height,
+            image: Arc::new(image),
+        })
+    }
+
+    pub(crate) fn writing(&self) -> bool {
+        *self.writing.borrow()
+    }
+    pub(crate) fn set_writing(&self, writing: bool) {
+        self.writing.send_replace(writing);
+    }
+    // Subscribe at revocation so a later gesture cannot extend teardown.
+    pub(crate) fn pending_write(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        let mut writing = self.writing.subscribe();
+        let pending = *writing.borrow_and_update();
+        pending.then_some(writing)
+    }
+    async fn reserve_input(
+        &self,
+        deadline: Duration,
+    ) -> Result<mpsc::Permit<'_, SessionOp>, assistant::Error> {
+        tokio::time::timeout(deadline, self.input_tx.reserve())
+            .await
+            .map_err(|_| assistant::Error::Busy)?
+            .map_err(|_| assistant::Error::Disconnected)
+    }
+    pub(crate) async fn send_frame(&self, frame: assistant::Frame) -> Result<(), assistant::Error> {
+        let permit = self.reserve_input(WRITE_TIMEOUT).await?;
+        frame.enqueue(permit)
+    }
+
     /// Queue a batch of input operations. `Ok(true)` once queued, `Ok(false)`
     /// when the session task has fallen behind and the queue is full, `Err`
     /// once the task is gone.
@@ -249,10 +364,16 @@ impl RdpSession {
         if ops.is_empty() {
             return Ok(true);
         }
-        match self.input_tx.try_send(SessionOp::Input(ops)) {
+        let manual = ops.iter().any(|op| matches!(op, InputOp::Op(_)));
+        let send = || match self.input_tx.try_send(SessionOp::Input(ops)) {
             Ok(()) => Ok(true),
             Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
             Err(mpsc::error::TrySendError::Closed(_)) => Err("rdp: session is closed".to_string()),
+        };
+        if manual {
+            assistant::manual_input(&self.shared.alive, send)
+        } else {
+            send()
         }
     }
 
@@ -273,6 +394,7 @@ impl RdpSession {
         height: u16,
         scale_factor: u32,
     ) -> Result<(), String> {
+        assistant::rdp_resize(&self.shared.alive, || {});
         self.input_tx
             .send(SessionOp::Resize {
                 width,
@@ -298,35 +420,9 @@ impl RdpSession {
     /// Fetching eagerly would instead put every copy-made-inside-the-remote on
     /// the wire - the common case in a remote desktop - which with images is
     /// multi-megabyte inbound reassembly on the loop that also serves frames,
-    /// for data nobody pastes. Flipping to eager is one call site: the
-    /// `SendInitiatePaste` send below moves to `on_remote_copy`.
-    ///
-    /// A full queue on either path logs and returns `Ok(())`. Nothing is
-    /// stranded: the next focus edge retries, and unlike a format-data request
-    /// neither path has a peer waiting on a reply.
-    pub fn clipboard_focus(&self, focused: bool) -> Result<(), String> {
-        if focused {
-            cliprdr::advertise(&self.clipboard, &self.input_tx);
-            return Ok(());
-        }
-        if !self.clipboard.mode.remote_to_host() {
-            return Ok(());
-        }
-        let Some(format) = *self.clipboard.best_remote.lock_or_recover() else {
-            return Ok(());
-        };
-        match self
-            .input_tx
-            .try_send(SessionOp::Clipboard(ClipboardMessage::SendInitiatePaste(
-                format,
-            ))) {
-            // Recorded only once the send succeeded. Setting it first would
-            // leave a pending format with no response coming, which the next
-            // unrelated response would then decode against.
-            Ok(()) => *self.clipboard.pending_paste.lock_or_recover() = Some(format),
-            Err(e) => log::warn!("rdp: could not queue a clipboard paste request: {e}"),
-        }
-        Ok(())
+    /// for data nobody pastes.
+    pub fn clipboard_focus(&self, at: u64, focused: bool) {
+        self.clipboard().focus(at, focused, &self.input_tx);
     }
 
     /// Encode `batch` against the current framebuffer. Empty rather than the
@@ -440,7 +536,10 @@ impl RdpSession {
     /// knows it closed the session, but attached mirrors do not, and they have
     /// no other way to find out.
     pub async fn close(self: Arc<Self>) {
-        self.shared.alive.store(false, Ordering::Release);
+        self.revoke();
+        if let Some(mut writing) = self.pending_write() {
+            let _ = writing.changed().await;
+        }
         self.emit_all(&RdpEvent::Disconnected {
             reason: "closed by the client".to_owned(),
         });
@@ -512,7 +611,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// which reads and writes the same `Framed`, and an outbound queue would need a
 /// full-queue policy on top of the input queue's - a second task and a second way
 /// for a session to sit at `alive: true` with nothing draining it.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Live mirror sinks per session. Low because Tauri's channel API needs an
 /// owned `Vec<u8>` per sink (see `ChannelTransport::deliver`), so each extra
@@ -798,6 +897,9 @@ pub async fn connect(
         // dropped network until something tries to write.
         log::warn!("rdp: could not enable TCP keepalive on {host}:{port}: {e}");
     }
+    let peer = tcp
+        .peer_addr()
+        .map_err(|e| format!("rdp: reading peer address failed: {e}"))?;
     let client_addr = tcp
         .local_addr()
         .map_err(|e| format!("rdp: reading local address failed: {e}"))?;
@@ -992,6 +1094,9 @@ pub async fn connect(
         mirrors: Mutex::new(Vec::new()),
         dims: Mutex::new((width, height)),
         alive: AtomicBool::new(true),
+        epoch: AtomicU64::new(0),
+        painted: AtomicBool::new(false),
+        clipboard,
     });
 
     let _ = sink.send(event_body(&RdpEvent::Connected {
@@ -1017,6 +1122,7 @@ pub async fn connect(
 
     Ok(Arc::new(RdpSession {
         input_tx,
+        writing: tokio::sync::watch::channel(false).0,
         task: tokio::sync::Mutex::new(Some(task)),
         exit_signal: Mutex::new(Some(exit_rx)),
         shared,
@@ -1025,7 +1131,9 @@ pub async fn connect(
         username: input.username,
         fingerprint,
         created_at_ms,
-        clipboard,
+        domain: input.domain,
+        peer,
+        binding: std::sync::OnceLock::new(),
     }))
 }
 
@@ -1062,6 +1170,62 @@ async fn write_frame<W: FramedWrite>(
     }
 }
 
+fn paste_event(
+    event: Option<cliprdr::ClipEvent>,
+    ticket: &mut Option<assistant::Frame>,
+) -> (Option<assistant::Frame>, bool) {
+    use cliprdr::ClipEvent;
+    match event {
+        Some(ClipEvent::Replaced) => {
+            if let Some(frame) = ticket.take() {
+                frame.withdraw(true);
+            }
+        }
+        Some(ClipEvent::List(ok)) if ticket.as_ref().is_some_and(|f| !f.accepted()) => {
+            if ok {
+                *ticket = ticket.take().and_then(assistant::Frame::accept);
+            } else if let Some(frame) = ticket.take() {
+                frame.withdraw(false);
+            }
+        }
+        Some(ClipEvent::Request(owner, format)) => {
+            if format == ClipboardFormatId::CF_UNICODETEXT
+                && ticket
+                    .as_ref()
+                    .is_some_and(|f| f.owner() == owner && f.accepted())
+            {
+                return (ticket.take(), true);
+            }
+            return (None, true);
+        }
+        _ => {}
+    }
+    (None, false)
+}
+
+fn clipboard_bytes(stage: &mut ActiveStage, message: ClipboardMessage) -> Option<Vec<u8>> {
+    let client = stage.get_svc_processor_mut::<CliprdrClient>()?;
+    let messages = match message {
+        ClipboardMessage::SendInitiateCopy(formats) => client.initiate_copy(&formats),
+        ClipboardMessage::SendInitiatePaste(format) => client.initiate_paste(format),
+        ClipboardMessage::SendFormatData(data) => client.submit_format_data(data),
+        ClipboardMessage::Error(e) => {
+            log::warn!("rdp: clipboard backend error: {e}");
+            return None;
+        }
+        _ => {
+            log::warn!("rdp: ignoring out-of-scope clipboard message");
+            return None;
+        }
+    }
+    .inspect_err(|e| log::warn!("rdp: encoding a clipboard message failed: {e}"))
+    .ok()?;
+    stage
+        .process_svc_processor_messages(messages)
+        .inspect_err(|e| log::warn!("rdp: {}", session_error("sending a clipboard message", e)))
+        .ok()
+}
+
 /// The active-stage loop.
 ///
 /// Every `ActiveStageOutput` variant is handled. `ResponseFrame` **must** be
@@ -1083,6 +1247,7 @@ async fn run(
     // suppresses no-op transitions, so rebuilding it per command would resend
     // held modifiers and lose auto-repeat suppression.
     let mut keys = Database::new();
+    let mut unicode = 0;
 
     let emit = |event: &RdpEvent| {
         let body = event_body(event);
@@ -1094,16 +1259,20 @@ async fn run(
     enum Wake {
         Pdu(ironrdp_pdu::Action, BytesMut),
         Input(Vec<InputOp>),
+        Assistant(assistant::Frame),
         Resize {
             width: u16,
             height: u16,
             scale_factor: u32,
         },
-        Clipboard(ClipboardMessage),
+        Clipboard(cliprdr::Queued),
+        Expired,
     }
 
+    let mut ticket = None;
     let ending = 'session: loop {
         let wake = tokio::select! {
+            _=assistant::Frame::expiry(&mut ticket)=>Wake::Expired,
             // read_pdu is documented cancel-safe: buffered bytes survive a drop.
             pdu = framed.read_pdu() => match pdu {
                 Ok((action, payload)) => Wake::Pdu(action, payload),
@@ -1111,6 +1280,7 @@ async fn run(
             },
             op = input_rx.recv() => match op {
                 Some(SessionOp::Input(ops)) => Wake::Input(ops),
+                Some(SessionOp::Assistant(frame))=> Wake::Assistant(frame),
                 Some(SessionOp::Resize { width, height, scale_factor }) => {
                     Wake::Resize { width, height, scale_factor }
                 }
@@ -1120,7 +1290,13 @@ async fn run(
             },
         };
 
-        let outputs = match wake {
+        let mut from_server = matches!(wake, Wake::Pdu(..));
+        let mut action_frame = None;
+        let mut outputs = match wake {
+            Wake::Expired => {
+                action_frame = ticket.take().and_then(assistant::Frame::on_timer);
+                Vec::new()
+            }
             Wake::Pdu(action, payload) => {
                 let mut image = shared.image.lock_or_recover();
                 match stage.process(&mut image, action, &payload) {
@@ -1129,6 +1305,10 @@ async fn run(
                         break 'session Ending::Faulted(session_error("rdp: protocol error", &e))
                     }
                 }
+            }
+            Wake::Assistant(frame) => {
+                action_frame = Some(frame);
+                Vec::new()
             }
             Wake::Input(ops) => {
                 // Keep the fastpath processor's idea of the cursor position in
@@ -1141,6 +1321,7 @@ async fn run(
                     stage.update_mouse_pos(pos.x, pos.y);
                 }
                 let events = apply_input(&mut keys, ops);
+                gesture::track(&mut unicode, &events);
                 if events.is_empty() {
                     // The batch changed no state (e.g. a move to the same
                     // pixel); nothing to send.
@@ -1204,56 +1385,91 @@ async fn run(
                     }
                 }
             }
-            Wake::Clipboard(message) => {
-                // The inner block ends the `&mut stage` borrow before the
-                // shared one below; `CliprdrSvcMessages` borrows nothing from
-                // `stage`.
-                let encoded = {
-                    let Some(cliprdr) = stage.get_svc_processor_mut::<CliprdrClient>() else {
-                        // The channel is off for this session, or the server
-                        // never joined it.
-                        continue;
-                    };
-                    match message {
-                        ClipboardMessage::SendInitiateCopy(formats) => {
-                            cliprdr.initiate_copy(&formats)
-                        }
-                        ClipboardMessage::SendInitiatePaste(format) => {
-                            cliprdr.initiate_paste(format)
-                        }
-                        ClipboardMessage::SendFormatData(response) => {
-                            cliprdr.submit_format_data(response)
-                        }
-                        ClipboardMessage::Error(e) => {
-                            log::warn!("rdp: clipboard backend error: {e}");
-                            continue;
-                        }
-                        // Never sent: the file capabilities are unadvertised.
-                        other => {
-                            log::warn!("rdp: ignoring out-of-scope clipboard message {other:?}");
-                            continue;
-                        }
-                    }
+            Wake::Clipboard(queued) => {
+                let Some((message, transfer)) = shared.clipboard.commit(queued) else {
+                    continue;
                 };
-                // Both failures are non-fatal, and deliberately so: a clipboard
-                // round trip that fails costs one copy, while ending the
-                // session over it would cost the desktop.
-                let messages = match encoded {
-                    Ok(messages) => messages,
-                    Err(e) => {
-                        log::warn!("rdp: encoding a clipboard message failed: {e}");
-                        continue;
+                if let Some(bytes) = clipboard_bytes(&mut stage, message) {
+                    if let Err(e) = write_frame(&mut framed, &bytes, WRITE_TIMEOUT).await {
+                        break 'session Ending::Faulted(format!("rdp: write failed: {e}"));
                     }
-                };
-                match stage.process_svc_processor_messages(messages) {
-                    Ok(bytes) => vec![ActiveStageOutput::ResponseFrame(bytes)],
-                    Err(e) => {
-                        log::warn!("rdp: {}", session_error("sending a clipboard message", &e));
-                        Vec::new()
-                    }
+                    transfer.sent();
                 }
+                continue;
             }
         };
+
+        // Drain the single clipboard callback outside the image lock.
+        let reply;
+        if from_server {
+            (action_frame, reply) = paste_event(shared.clipboard.take_event(), &mut ticket);
+        } else {
+            reply = false;
+        }
+        let mut needs_reply = reply;
+        while let Some((write, effect)) = action_frame
+            .take()
+            .and_then(|frame| frame.commit(&shared.alive, gesture::held(&keys, unicode)))
+        {
+            needs_reply = false;
+            use assistant::Effect;
+            let message = match effect {
+                Effect::Input(ops) => {
+                    let encoded = gesture::encode(
+                        &mut keys,
+                        ops,
+                        &mut stage,
+                        &mut shared.image.lock_or_recover(),
+                    );
+                    let mut input = match encoded {
+                        Ok(outputs) => outputs,
+                        Err(message) => break 'session Ending::Faulted(message),
+                    };
+                    if let Err(e) = gesture::write(&mut framed, &mut input, WRITE_TIMEOUT).await {
+                        break 'session Ending::Faulted(format!("rdp: write failed: {e}"));
+                    }
+                    outputs.extend(input);
+                    None
+                }
+                Effect::Offer => Some(ClipboardMessage::SendInitiateCopy(vec![
+                    ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+                ])),
+                Effect::Text(text) => {
+                    let Some(data) =
+                        cliprdr::text_to_format_data(&text, ClipboardFormatId::CF_UNICODETEXT)
+                    else {
+                        break 'session Ending::Faulted(
+                            "rdp: could not encode clipboard text".into(),
+                        );
+                    };
+                    Some(ClipboardMessage::SendFormatData(data))
+                }
+            };
+            if let Some(message) = message {
+                let Some(bytes) = clipboard_bytes(&mut stage, message) else {
+                    break 'session Ending::Faulted(
+                        "rdp: could not encode clipboard transfer".into(),
+                    );
+                };
+                if let Err(e) = write_frame(&mut framed, &bytes, WRITE_TIMEOUT).await {
+                    break 'session Ending::Faulted(format!("rdp: write failed: {e}"));
+                }
+            }
+            ticket = write.sent();
+            // An eager peer needs the data on the wire before the shortcut. Recheck
+            // the unspent chord under the gate even here, without another read.
+            if ticket.as_ref().is_some_and(assistant::Frame::shortcut_due) {
+                action_frame = ticket.take();
+            }
+        }
+        if needs_reply {
+            let error = ClipboardMessage::SendFormatData(FormatDataResponse::new_error());
+            if let Some(bytes) = clipboard_bytes(&mut stage, error) {
+                if let Err(e) = write_frame(&mut framed, &bytes, WRITE_TIMEOUT).await {
+                    break 'session Ending::Faulted(format!("rdp: write failed: {e}"));
+                }
+            }
+        }
 
         // Outputs are drained OUTSIDE the select above, and that is load
         // bearing: `Framed::write_all` is NOT cancel-safe - it may have
@@ -1296,6 +1512,9 @@ async fn run(
                         log::trace!("rdp: dropping empty graphics-update sentinel");
                         continue;
                     }
+                    if from_server {
+                        shared.painted.store(true, Ordering::Release);
+                    }
                     let armed = {
                         let mut batcher = shared.batcher.lock_or_recover();
                         let was_empty = batcher.is_empty();
@@ -1331,6 +1550,8 @@ async fn run(
                     break 'session Ending::Graceful(reason.description());
                 }
                 ActiveStageOutput::DeactivateAll(mut activation) => {
+                    from_server = false;
+                    shared.deactivate();
                     log::info!("rdp: DeactivateAll, re-running the activation sequence");
                     // Bounded, unlike every earlier version of this. The
                     // sequence starts in `CapabilitiesExchange`, whose
@@ -1418,7 +1639,7 @@ async fn run(
         }
     };
 
-    shared.alive.store(false, Ordering::Release);
+    assistant::revoke_rdp(&shared.alive);
     let reason = match ending {
         Ending::Graceful(reason) => reason,
         Ending::Faulted(message) => {
@@ -1878,6 +2099,9 @@ mod tests {
             mirrors: Mutex::new(Vec::new()),
             dims: Mutex::new((width, height)),
             alive: AtomicBool::new(true),
+            epoch: AtomicU64::new(0),
+            painted: AtomicBool::new(false),
+            clipboard: Arc::new(ClipboardShared::new(RdpClipboardMode::Both)),
         })
     }
 
@@ -1895,6 +2119,7 @@ mod tests {
         let (input_tx, input_rx) = mpsc::channel::<SessionOp>(INPUT_QUEUE_DEPTH);
         let session = Arc::new(RdpSession {
             input_tx,
+            writing: tokio::sync::watch::channel(false).0,
             task: tokio::sync::Mutex::new(None),
             exit_signal: Mutex::new(None),
             shared,
@@ -1903,7 +2128,9 @@ mod tests {
             username: "admin".to_owned(),
             fingerprint: "AA:BB".to_owned(),
             created_at_ms: 1,
-            clipboard: Arc::new(ClipboardShared::new(RdpClipboardMode::Both)),
+            domain: None,
+            peer: "127.0.0.1:3389".parse().unwrap(),
+            binding: std::sync::OnceLock::new(),
         });
         (session, input_rx)
     }
@@ -1925,6 +2152,451 @@ mod tests {
             recorder.seen.lock_or_recover().push(entry);
             Ok(())
         })
+    }
+
+    // The assistant fixtures install a chat in the process-wide gate.
+    static CHAT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    #[tokio::test]
+    async fn rdp_pause_retains_one_result_without_pixels_or_control() {
+        use assistant::{Effect, Frame};
+        use ironrdp_cliprdr::backend::CliprdrBackend;
+        let _chat = CHAT.acquire().await.unwrap();
+        for anthropic in [false, true] {
+            for (name, stop, expected) in [
+                ("rdp_click", "during", "Input may already have been sent"),
+                ("rdp_key", "after append", "already appended"),
+                ("rdp_click", "sent", "Input sent, effect not verified."),
+                ("rdp_key", "sent", "Input sent, effect not verified."),
+                ("rdp_paste", "sent", "Shift+Insert and text sent"),
+                (
+                    "rdp_paste",
+                    "withdrawn",
+                    "Shift+Insert sent. Remote clipboard replaced. Offer withdrawn.",
+                ),
+                ("rdp_paste", "held", "No keys sent."),
+            ] {
+                let shared = shared_fixture(64, 32);
+                let (session, mut rx) = session_fixture(shared.clone(), recording(&Arc::default()));
+                let binding = session.bind(0, 2).unwrap();
+                let clip = &shared.clipboard;
+                let mut backend =
+                    TerviaCliprdrBackend::new(clip.clone(), session.input_tx.downgrade());
+                backend.on_ready();
+                let (frame, mut actions) = Frame::test_action(session, binding, name, anthropic);
+                let pause = || assistant::manual_input(&shared.alive, || {});
+                let commit = |f: Frame| f.commit(&shared.alive, false).unwrap();
+                if stop == "held" {
+                    assert!(frame.commit(&shared.alive, true).is_none());
+                } else if name == "rdp_paste" {
+                    let (offer, Effect::Offer) = commit(frame) else {
+                        panic!()
+                    };
+                    let mut ticket = offer.sent();
+                    backend.on_format_list_response(true);
+                    paste_event(clip.take_event(), &mut ticket);
+                    let mut next = ticket.unwrap();
+                    next.test_expire();
+                    let (chord, Effect::Input(_)) = commit(next.on_timer().unwrap()) else {
+                        panic!()
+                    };
+                    let text = chord.sent().unwrap();
+                    if stop == "withdrawn" {
+                        text.withdraw(true);
+                    } else {
+                        let (reply, Effect::Text(_)) = commit(text) else {
+                            panic!()
+                        };
+                        let repeat = reply.sent().unwrap();
+                        pause();
+                        assert!(repeat.commit(&shared.alive, false).is_none());
+                    }
+                } else {
+                    let (write, Effect::Input(_)) = commit(frame) else {
+                        panic!()
+                    };
+                    if stop == "during" {
+                        pause();
+                    }
+                    assert!(write.sent().is_none());
+                    if stop == "after append" {
+                        Frame::test_append();
+                    }
+                }
+                pause();
+                let body = Frame::test_paused_request();
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(
+                    messages.len(),
+                    if anthropic { 3 } else { 4 },
+                    "{name} {stop}"
+                );
+                let call = &messages[messages.len() - 2];
+                let result = &messages[messages.len() - 1];
+                let status = if anthropic {
+                    assert_eq!(call["content"][0]["id"], "call_1");
+                    assert_eq!(result["content"][0]["tool_use_id"], "call_1");
+                    &result["content"][0]["content"][0]["text"]
+                } else {
+                    assert_eq!(call["tool_calls"][0]["id"], "call_1");
+                    assert_eq!(result["tool_call_id"], "call_1");
+                    &result["content"]
+                };
+                let status = status.as_str().unwrap();
+                assert!(status.contains(expected), "{name} {stop}: {status}");
+                if !matches!(stop, "during" | "after append") {
+                    assert!(status.contains("Observe the screen. Do not repeat."));
+                }
+                assert!(!body["messages"].to_string().contains(r#""type":"image"#));
+                assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+                assert!(body["tools"].to_string().contains("rdp_screenshot"));
+                assert!(rx.try_recv().is_err());
+                let cards = actions();
+                assert_eq!(cards.len(), if stop == "held" { 1 } else { 2 });
+                assert_eq!(
+                    cards.last().unwrap(),
+                    if matches!(stop, "held" | "withdrawn") {
+                        "notSent"
+                    } else {
+                        "sent"
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rdp_termination_waits_only_for_committed_input() {
+        use assistant::{Effect, Frame};
+        use futures_util::poll;
+        use ironrdp_cliprdr::backend::CliprdrBackend;
+        use tokio::io::AsyncReadExt;
+        let _chat = CHAT.acquire().await.unwrap();
+        for (exit, close) in [(false, false), (true, false), (true, true)] {
+            for stop in ["before", "peer", "up", "failure"] {
+                let shared = shared_fixture(64, 32);
+                let (session, _rx) = session_fixture(shared.clone(), recording(&Arc::default()));
+                let binding = session.bind(0, 2).unwrap();
+                let name = if stop == "peer" {
+                    "rdp_paste"
+                } else {
+                    "rdp_drag"
+                };
+                TerviaCliprdrBackend::new(shared.clipboard.clone(), session.input_tx.downgrade())
+                    .on_ready();
+                let (frame, _actions) = Frame::test_action(session.clone(), binding, name, false);
+                let reply = Frame::test_terminate(frame.owner(), exit, close);
+                tokio::pin!(reply);
+                if stop == "before" {
+                    assert!(poll!(&mut reply).is_ready());
+                    assert!(frame.commit(&shared.alive, false).is_none());
+                    continue;
+                }
+                let (write, effect) = frame.commit(&shared.alive, false).unwrap();
+                if stop == "peer" {
+                    assert!(matches!(effect, Effect::Offer));
+                    let ticket = write.sent().unwrap();
+                    assert!(poll!(&mut reply).is_ready());
+                    assert!(ticket.accept().is_none());
+                    continue;
+                }
+                let Effect::Input(ops) = effect else { panic!() };
+                let mut frames = gesture::tests::outputs(&mut Database::new(), ops);
+                assert_eq!(frames.len(), 6);
+                // Room for the initial move and button-down only.
+                let (socket, mut peer) = tokio::io::duplex(16);
+                let mut writer = TokioFramed::new(socket);
+                let send = gesture::write(&mut writer, &mut frames, Duration::from_secs(2));
+                tokio::pin!(send);
+                assert!(poll!(&mut send).is_pending());
+                let mut down = [0; 16];
+                assert!(matches!(
+                    poll!(std::pin::pin!(peer.read_exact(&mut down))),
+                    std::task::Poll::Ready(Ok(16))
+                ));
+                assert_eq!(&down[9..], &[0x20, 0, 0x90, 0, 0, 0, 0]);
+                assert!(poll!(&mut reply).is_pending(), "released before button-up");
+                assert!(Frame::test_revoked() && session.writing());
+                if stop == "failure" {
+                    drop(peer);
+                    assert!(send.await.is_err());
+                    drop(write);
+                } else {
+                    let mut rest = [0; 5 * 9];
+                    tokio::time::timeout(Duration::from_secs(3), async {
+                        tokio::try_join!(send, peer.read_exact(&mut rest)).unwrap();
+                    })
+                    .await
+                    .unwrap();
+                    assert_eq!(&rest[38..], &[0x20, 0, 0x10, 1, 0, 1, 0]);
+                    assert!(poll!(&mut reply).is_pending());
+                    assert!(write.sent().is_none());
+                }
+                assert!(poll!(&mut reply).is_ready());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rdp_paste_one_shortcut_repeated_reads_and_revocation() {
+        let _chat = CHAT.acquire().await.unwrap();
+        use assistant::Effect;
+        use ironrdp_cliprdr::backend::CliprdrBackend;
+        use ironrdp_cliprdr::pdu::FormatDataRequest;
+        for stop in [
+            "before offer",
+            "offer",
+            "before ok",
+            "reject",
+            "replace",
+            "list timeout",
+            "before prefetch",
+            "during prefetch",
+            "after prefetch",
+            "early chord",
+            "early repeat",
+            "early held",
+            "early replace",
+            "chord",
+            "after chord",
+            "before reply",
+            "text timeout",
+            "text",
+            "repeat",
+            "consume",
+            "end",
+        ] {
+            let shared = shared_fixture(64, 32);
+            let (session, mut rx) = session_fixture(shared.clone(), recording(&Arc::default()));
+            let binding = session.bind(0, 2).unwrap();
+            let clip = &shared.clipboard;
+            let mut backend = TerviaCliprdrBackend::new(clip.clone(), session.input_tx.downgrade());
+            backend.on_ready();
+            let (frame, mut actions) =
+                assistant::Frame::test_action(session.clone(), binding, "rdp_paste", false);
+            let owner = frame.owner();
+            let pause = || assistant::manual_input(&shared.alive, || {});
+            let commit = |f: assistant::Frame| f.commit(&shared.alive, false);
+            let request =
+                |b: &mut TerviaCliprdrBackend, ticket: &mut Option<assistant::Frame>, format| {
+                    b.on_format_data_request(FormatDataRequest { format });
+                    let (action, reply) = paste_event(clip.take_event(), ticket);
+                    assert!(reply);
+                    action.and_then(commit)
+                };
+            if stop == "before offer" {
+                pause();
+                assert!(commit(frame).is_none());
+                continue;
+            }
+            let (list, Effect::Offer) = commit(frame).unwrap() else {
+                panic!()
+            };
+            assert!(session.writing());
+            if stop == "offer" {
+                pause();
+            }
+            let mut ticket = list.sent();
+            assert!(!session.writing() && !clip.can_paste(owner));
+            let unicode = ClipboardFormatId::CF_UNICODETEXT;
+            assert!(request(&mut backend, &mut ticket, unicode).is_none());
+            if stop == "before ok" {
+                pause();
+            }
+            if stop == "replace" {
+                backend.on_remote_copy(&[]);
+                assert!(paste_event(clip.take_event(), &mut ticket).0.is_none());
+            }
+            if stop == "list timeout" {
+                ticket.as_mut().unwrap().test_expire();
+            }
+            backend.on_format_list_response(stop != "reject");
+            let (chord, reply) = paste_event(clip.take_event(), &mut ticket);
+            assert!(!reply && clip.can_paste(owner));
+            assert!(
+                chord.is_none(),
+                "OK must allow an eager request before Shift+Insert"
+            );
+            if matches!(
+                stop,
+                "offer" | "before ok" | "replace" | "reject" | "list timeout"
+            ) {
+                assert!(ticket.is_none());
+                assert_eq!(actions(), ["committed", "notSent"]);
+                continue;
+            }
+            assert!(!session.writing());
+            assert!(request(&mut backend, &mut ticket, ClipboardFormatId::CF_TEXT).is_none());
+            if stop == "early replace" {
+                backend.on_remote_copy(&[]);
+                assert!(paste_event(clip.take_event(), &mut ticket).0.is_none());
+                assert!(ticket.is_none());
+                assert_eq!(actions(), ["committed", "notSent"]);
+                continue;
+            }
+            let early = stop.starts_with("early") || stop.ends_with("prefetch");
+            let chord = if early {
+                if stop == "before prefetch" {
+                    pause();
+                }
+                let Some((write, Effect::Text(text))) = request(&mut backend, &mut ticket, unicode)
+                else {
+                    assert_eq!(stop, "before prefetch");
+                    assert_eq!(actions(), ["committed", "notSent"]);
+                    continue;
+                };
+                assert_eq!(&*text, "one\ntwo\n");
+                if stop == "during prefetch" {
+                    pause();
+                }
+                let next = write.sent();
+                if stop == "after prefetch" {
+                    pause();
+                }
+                if next.as_ref().is_some_and(assistant::Frame::shortcut_due) {
+                    next.and_then(|frame| frame.commit(&shared.alive, stop == "early held"))
+                } else {
+                    None
+                }
+            } else {
+                let mut next = ticket.take().unwrap();
+                next.test_expire();
+                next.on_timer().and_then(commit)
+            };
+            let Some((write, Effect::Input(ops))) = chord else {
+                assert!(matches!(
+                    stop,
+                    "during prefetch" | "after prefetch" | "early held"
+                ));
+                assert_eq!(actions(), ["committed", "uncertain"]);
+                continue;
+            };
+            let mut keys = Database::new();
+            let input = FastPathInput::new(apply_input(&mut keys, ops)).unwrap();
+            assert_eq!(
+                &ironrdp_core::encode_vec(&input).unwrap()[2..],
+                &[0, 0x2a, 2, 0x52, 3, 0x52, 1, 0x2a]
+            );
+            assert!(!gesture::held(&keys, 0));
+            if matches!(stop, "chord" | "early chord") {
+                pause();
+            }
+            ticket = write.sent();
+            if early {
+                if stop == "early repeat" {
+                    assistant::Frame::test_advance(false);
+                    let (write, Effect::Text(text)) =
+                        request(&mut backend, &mut ticket, unicode).unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(&*text, "one\ntwo\n");
+                    ticket = write.sent();
+                    assistant::Frame::test_advance(true);
+                }
+                assert!(request(&mut backend, &mut ticket, unicode).is_none());
+                assert_eq!(actions(), ["committed", "sent"]);
+                continue;
+            }
+            assert!(request(&mut backend, &mut ticket, ClipboardFormatId::CF_TEXT).is_none());
+            if stop == "after chord" {
+                backend.on_remote_copy(&[]);
+                assert!(paste_event(clip.take_event(), &mut ticket).0.is_none());
+            }
+            backend.on_format_data_request(FormatDataRequest { format: unicode });
+            if stop == "before reply" {
+                pause();
+            }
+            if stop == "text timeout" {
+                ticket.as_mut().unwrap().test_expire();
+            }
+            if stop == "end" {
+                session.revoke();
+            }
+            let (action, reply) = paste_event(clip.take_event(), &mut ticket);
+            assert!(reply && rx.try_recv().is_err());
+            let Some((write, Effect::Text(text))) = action.and_then(commit) else {
+                if stop == "end" {
+                    assert!(!clip.held(owner));
+                } else {
+                    assert!(matches!(
+                        stop,
+                        "chord" | "after chord" | "before reply" | "text timeout"
+                    ));
+                    assert_eq!(actions(), ["committed", "notSent"]);
+                }
+                continue;
+            };
+            assert_eq!(&*text, "one\ntwo\n");
+            if stop == "text" {
+                pause();
+            }
+            ticket = write.sent();
+            if stop != "text" {
+                assistant::Frame::test_advance(false);
+                let (repeat, Effect::Text(again)) =
+                    request(&mut backend, &mut ticket, unicode).unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(text, again);
+                if stop == "repeat" {
+                    pause();
+                } else {
+                    assistant::Frame::test_advance(true);
+                }
+                ticket = repeat.sent();
+            }
+            assert!(request(&mut backend, &mut ticket, unicode).is_none());
+            assert_eq!(actions(), ["committed", "sent"]);
+            assert!(!session.writing());
+        }
+    }
+
+    #[test]
+    fn rdp_binding_is_private_to_the_live_pane() {
+        let (session, _rx) = session_fixture(shared_fixture(64, 32), recording(&Arc::default()));
+        let token = session.bind(1, 2).unwrap();
+        assert!(session.bind(1, 2).is_none());
+        assert!(session.matches(1, 2, token));
+        assert!(!session.matches(2, 2, token));
+        assert!(!session.matches(1, 3, token));
+        assert!(!session.matches(1, 2, Uuid::new_v4()));
+        let target = session.target(2).unwrap();
+        assert!(target.label().contains("loopback"));
+        assert!(target.label().contains("AA:BB"));
+        assert_eq!(serde_json::to_value(target).unwrap()["kind"], "rdp");
+        assert!(!serde_json::to_string(&session.info(1))
+            .unwrap()
+            .contains(&token.to_string()));
+        session.revoke();
+        assert!(!session.matches(1, 2, token));
+    }
+
+    #[test]
+    fn rdp_epoch_requires_new_paint_without_draining_updates() {
+        let shared = shared_fixture(64, 32);
+        let (session, _rx) = session_fixture(shared.clone(), recording(&Arc::default()));
+        let before = session.epoch();
+        assert!(session.capture(before).is_err());
+        shared.painted.store(true, Ordering::Release);
+        shared.batcher.lock_or_recover().push(Rect {
+            x: 1,
+            y: 2,
+            w: 3,
+            h: 4,
+        });
+        let shot = session.capture(before).unwrap();
+        assert_eq!((shot.width, shot.height), (64, 32));
+        assert!(!shared.batcher.lock_or_recover().is_empty());
+        for (w, h) in [(64, 32), (128, 32), (64, 32)] {
+            shared.deactivate();
+            apply_reactivation(&shared, w, h).unwrap();
+            assert!(session.capture(session.epoch()).is_err());
+            shared.painted.store(true, Ordering::Release);
+            assert!(session.capture(before).is_err());
+            assert!(session.capture(session.epoch()).is_ok());
+        }
     }
 
     /// The stateful half of a reactivation: framebuffer, dims and batcher have
@@ -2074,6 +2746,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rdp_full_queue() {
+        let (session, mut rx) = session_fixture(shared_fixture(4, 4), EventSink::new(|_| Ok(())));
+        for _ in 0..INPUT_QUEUE_DEPTH {
+            assert!(session.send_input(vec![InputOp::ReleaseAll]).unwrap());
+        }
+        let short = Duration::from_millis(5);
+        assert!(matches!(
+            session.reserve_input(short).await,
+            Err(assistant::Error::Busy)
+        ));
+        let reserve = session.reserve_input(Duration::from_secs(1));
+        tokio::pin!(reserve);
+        assert!(tokio::time::timeout(short, &mut reserve).await.is_err());
+        rx.recv().await.unwrap();
+        reserve
+            .await
+            .unwrap()
+            .send(SessionOp::Input(distinct_key_presses(1)));
+        for _ in 1..INPUT_QUEUE_DEPTH {
+            assert!(
+                matches!(rx.try_recv(), Ok(SessionOp::Input(ops)) if matches!(ops.as_slice(), [InputOp::ReleaseAll]))
+            );
+        }
+        assert!(
+            matches!(rx.try_recv(), Ok(SessionOp::Input(ops)) if matches!(ops.as_slice(), [InputOp::Op(_)]))
+        );
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        assert!(matches!(
+            session.reserve_input(Duration::from_secs(1)).await,
+            Err(assistant::Error::Disconnected)
+        ));
+    }
+
     /// The pull contract: a pull returns exactly what accumulated since the
     /// last one, and the next returns nothing until the server dirties
     /// something again.
@@ -2215,6 +2922,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rdp_revoke_order_close_waits_for_committed_release() {
+        for finished in [false, true] {
+            let shared = shared_fixture(4, 4);
+            let recorder = Arc::new(Recorder::default());
+            let (session, _rx) = session_fixture(shared.clone(), recording(&recorder));
+            session.set_writing(true);
+            if finished {
+                session.set_writing(false);
+            }
+            let close = session.clone().close();
+            tokio::pin!(close);
+            if !finished {
+                tokio::select! {
+                    biased;
+                    () = &mut close => panic!("aborted a committed gesture"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                assert!(!shared.alive.load(Ordering::Acquire));
+                assert!(recorder.seen.lock_or_recover().is_empty());
+                session.set_writing(false);
+            }
+            tokio::time::timeout(Duration::from_secs(1), close)
+                .await
+                .unwrap();
+            assert_eq!(recorder.seen.lock_or_recover().len(), 1);
+        }
+    }
+
     /// A kind whose Display already embeds its cause must not print it twice.
     #[test]
     fn error_flattening_does_not_duplicate() {
@@ -2243,7 +2979,7 @@ mod tests {
     /// A `FramedWrite` that accepts a write and never finishes it: a peer that
     /// stopped reading, where the socket buffer is full and `write_all` would park
     /// the session task there for as long as the peer stays quiet.
-    struct StalledWriter;
+    pub(super) struct StalledWriter;
 
     impl FramedWrite for StalledWriter {
         type WriteAllFut<'write> = core::future::Pending<io::Result<()>>;

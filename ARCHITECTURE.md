@@ -92,16 +92,17 @@ App-data dir of the bundle id (`dev.rendy.tervia`; `pnpm tauri:dev` uses
 - Secret services: `tervia-hosts`, `tervia-vault`, `tervia-sync`. Accounts are `<id>::<field>`.
 - Synced records carry `updatedAt`. Deletes leave 90-day tombstones (`src/lib/tombstones.ts`). Device-local fields never sync: pins, last connected, `startWithApp`.
 
-## SSH assistant
+## SSH and RDP assistant
 
 `src/modules/assistant/lifecycle.ts` owns the dock and its transcript. The
-winning SSH shell claim supplies a private binding, never a mirrored status.
-`src-tauri/src/modules/assistant/mod.rs` binds one live chat to that main
-document, leaf, shell, session, target, provider generation and policy revision.
+winning SSH shell or RDP connection supplies a private binding, never a
+mirrored status. `assistant_open` in `src-tauri/src/modules/assistant/mod.rs`
+binds one live chat to the main document, leaf, transport, session, target,
+provider generation and policy revision.
 A bounded, ordered event channel carries state before dependent task events.
 Only metadata and Stop for an outstanding job survive a page change.
 
-`assistant/native/` collects setup, sharing, mode and command decisions.
+`assistant/native/` collects setup, sharing, mode and action decisions.
 `assistant/profile.rs` verifies both halves of a profile change around a
 persisted disabled state. The versioned `tervia-assistant.json` holds the
 active generation, provider change or deletion stamp, account bases and exact
@@ -119,6 +120,38 @@ synchronous gate orders HTTP admission, revocation and each poll of SSH exec.
 `ssh/jobs.rs` runs a separate channel with no PTY and closed stdin. Once
 committed it drains independently of chat cancellation. Continue waits for
 the same job and appends the result once. No PTY input or job replay.
+
+For RDP, `rdp/cliprdr.rs` (`ClipboardShared`) holds both clipboard directions
+from chat open through teardown. A committed transfer makes open return Busy.
+Epoch checks discard stale work rather than replay it after release.
+If outbound sharing is enabled, the assistant can offer only its authorized
+Unicode text without lifting the hold or reading either clipboard. The RDP
+loop allows reads once the peer accepts the list. It waits up to 250 ms for
+an eager fetch, replying before Shift+Insert if requested. Otherwise it sends
+the shortcut first and allows 5 seconds for a request. Repeat reads end on
+revocation, replacement or consumption of the next model response. This
+replaces the remote clipboard.
+After End chat, a fresh focus list must be accepted before local data is
+served again if an AI offer went out.
+
+`assistant/task.rs` handles `rdp_screenshot` in `screenshot`. After an optional
+wait of up to 30 seconds, a blocking worker copies the desktop without
+draining pane updates.
+Only the latest task PNG enters the request, outside transcript records:
+a user image after the OpenAI tool result or inside the Anthropic tool result.
+
+RDP actions map screenshot pixel centres to desktop coordinates.
+Ask reviews each action natively. YOLO skips that review, not the one-use
+Rust grant. `rdp/session.rs` (`run`) rechecks authority and desktop epoch at
+commit on the shared input queue. A drag sends four spaced moves so controls
+can recognize the drag before release. It commits once and finishes through
+button-up under one write deadline, without interleaved input. Other gestures
+use one frame per commit. Single-line typing commits one Unicode scalar at a
+time. Enter is a separate action. The task waits between acknowledged writes
+outside the session loop.
+Stop drops the unsent text. After the last write, a live task takes a fresh
+screenshot. It may precede the remote repaint. Sent does not mean the
+remote application acted on the input.
 
 ## Flows
 

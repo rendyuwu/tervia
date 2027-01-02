@@ -1,5 +1,6 @@
 import { useStore } from "zustand";
 import { AssistantPanel } from "@/modules/assistant/AssistantPanel";
+import { assistantTitle } from "@/modules/assistant/lifecycle";
 import { assistant } from "@/modules/assistant/assistantRuntime";
 import { ResizableHandle, ResizablePanel } from "@/components/ui/resizable";
 import {
@@ -97,10 +98,11 @@ export function AppRightSlot({
 }: Props) {
   const sections: StackSection[] = [];
   const assistantOpen = useStore(assistant.store, (s) => s.visible);
+  const title = useStore(assistant.store, assistantTitle);
   if (assistantOpen)
     sections.push({
       key: "assistant",
-      title: "SSH assistant",
+      title,
       defaultSize: "60%",
       render: (controls, collapsed) => <AssistantPanel controls={controls} collapsed={collapsed} />,
     });

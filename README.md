@@ -43,6 +43,7 @@ Tauri 2: a Rust backend and one webview, no Electron. No telemetry.
 - TLS and CredSSP (NTLM), or TLS only for a server with no NLA (xrdp). Server certificate pinned on first connect.
 - Resolution follows the pane, or a fixed size. Clipboard text and images, both ways.
 - Direct, or tunnelled through a saved SSH host.
+- Optional [RDP assistant](#rdp-assistant) for screen inspection and control.
 
 **Backup and sync**
 
@@ -59,8 +60,8 @@ Tauri 2: a Rust backend and one webview, no Electron. No telemetry.
 - Themes, rebindable shortcuts, Command Palette (`Mod+Shift+P`, `@` for files).
 
 Secrets are stored per platform: macOS Keychain, a DPAPI-encrypted file on
-Windows, a plaintext mode-0600 file on Linux. This includes the SSH assistant
-profile and API key. See [known limits](KNOWN-LIMITS.md).
+Windows, a plaintext mode-0600 file on Linux. This includes the shared SSH and
+RDP assistant profile and API key. See [known limits](KNOWN-LIMITS.md).
 
 ## SSH assistant
 
@@ -107,6 +108,57 @@ terminal, then use **Continue** and review sharing again. An interrupted
 request can be billed twice. **Cancel** ends the task. **Exit YOLO** returns
 to the saved mode. Neither stops a running command. Use **Stop** separately
 and verify the remote state. Stop is not undo.
+
+## RDP assistant
+
+Select a connected RDP pane in the main window. Open **RDP assistant** and
+use the same [provider setup](#ssh-assistant) as SSH. Choose a model that
+accepts images and tool calls. Only one chat can be active at a time.
+
+**Start RDP chat** pauses local clipboard sharing both ways on this connection
+until **End chat**, even during Pause or Stop. No settings change. If the
+connection allows sharing to the remote, the assistant can paste its own
+text without reading or changing your local clipboard. This replaces the
+remote clipboard. Programs there can read and keep the text.
+
+After End chat, refocus the pane to share locally copied data, or copy again
+remotely and leave the pane to receive it, as allowed by your settings. After
+an AI paste, local data stays unavailable until the remote accepts normal
+sharing again. Even a delayed Paste can then fetch your local clipboard.
+
+On the first **Send** in every mode, check the target and provider in the
+native window. Confirm image support and allow ongoing screenshots, including
+on later messages. **AI can see this desktop** means sharing is on. The model
+can wait up to 30 seconds before a screenshot without another prompt. Screens
+can reveal secrets, including data already cached remotely. The provider may
+retain them and charge for requests. See [security](SECURITY.md#rdp-assistant).
+
+- **Read** allows screenshots only.
+- **Ask** (default for every new chat) requires native approval for each
+  action. Check the marked points, exact text or keys before approving.
+- **YOLO** skips action prompts for this chat. Verify and type the target and
+  accept responsibility. Malicious screen instructions can cause destructive
+  actions. Watch the separate **YOLO** indicator. **Exit YOLO** returns to Ask.
+  There is no Auto mode or rule list.
+
+The assistant can single- or double-click either left or right, drag with the
+left button, scroll up or down 1 to 10 notches, enter text and press keys
+or shortcuts. It prefers **Paste** (Shift+Insert), including for multiple
+lines. A terminal can run pasted lines. Some fields refuse paste or drop a
+final line break. **Type** is a single-line fallback. Characters may arrive
+incorrectly. Check the field before pressing Enter, a separate action.
+Letter and digit shortcuts use US key positions, which can produce different
+keys on other layouts. Use the pane header for Ctrl+Alt+Del.
+
+Mouse or keyboard input in the pane pauses sharing. Moving the pointer
+across a review or nudging it just after approval does not take over.
+Click, scroll or press a key in the pane to take over immediately.
+**Continue** requires fresh review. **Stop** ends sharing and cancels
+waits and unsent input, not a gesture already committed. Neither Pause nor
+Stop exits YOLO. Check the chat's action list and verify the result on the
+desktop before retrying.
+Text entries show the method, character count and any pasted line breaks,
+not the text. Sent means the input went out, not that the field accepted it.
 
 ## Install
 
@@ -161,7 +213,7 @@ Fork of [TEDI](https://github.com/IlhamriSKY/TEDI) `v0.4.22` by
 backend, terminal and editor; TEDI gave SSH, SFTP, port forwarding and the
 encrypted backup. Tervia drops TEDI's AI agent, extension system, in-app
 browser, Source Control panel and task scheduler, and is maintained
-independently. The opt-in SSH assistant is a separate implementation.
+independently. The opt-in SSH and RDP assistant is a separate implementation.
 Git history is intact back to both.
 
 ## License

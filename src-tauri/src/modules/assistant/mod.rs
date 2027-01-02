@@ -1,11 +1,13 @@
 //! One document, one opt-in chat and a serial task. Only Stop signals a committed job.
 mod authority;
 mod events;
-mod images;
+mod gesture;
+pub(crate) mod images;
 mod native;
 mod profile;
 mod provider;
 mod task;
+pub(crate) use task::{Effect, Frame};
 mod transfer;
 pub(crate) use profile::PortableProvider;
 pub(crate) use transfer::{now_ms, Snapshot};
@@ -14,6 +16,7 @@ mod tests;
 mod wire;
 use crate::modules::{
     lockext::LockExt,
+    rdp::{self, RdpSession},
     ssh::{
         self,
         jobs::{
@@ -42,6 +45,48 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 use wire::*;
+pub(crate) use wire::{Error, Target};
+
+#[derive(Clone)]
+pub(crate) struct Screen {
+    pub epoch: u64,
+    pub width: u16,
+    pub height: u16,
+    pub image: Arc<images::Frozen>,
+}
+
+enum Transport {
+    Ssh {
+        session: Arc<SshSession>,
+        shell: Arc<SshShell>,
+    },
+    Rdp(Arc<RdpSession>),
+}
+impl Transport {
+    fn matches(&self, doc: u64, b: Binding) -> bool {
+        match (self, b) {
+            (
+                Self::Ssh { shell, .. },
+                Binding::Ssh {
+                    leaf_id, binding, ..
+                },
+            ) => shell.matches(doc, leaf_id, binding),
+            (
+                Self::Rdp(session),
+                Binding::Rdp {
+                    leaf_id, binding, ..
+                },
+            ) => session.matches(doc, leaf_id, binding),
+            _ => false,
+        }
+    }
+    fn rdp(&self) -> Option<&Arc<RdpSession>> {
+        match self {
+            Self::Rdp(session) => Some(session),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Gate {
@@ -53,8 +98,12 @@ struct Gate {
     editing: Option<Uuid>,
     locked: bool,
     cache_off: Option<Uuid>,
+    image_off: Option<Uuid>,
+    text_only: std::collections::HashSet<u64>,
 }
 static GATE: LazyLock<Mutex<Gate>> = LazyLock::new(Mutex::default);
+// Fail closed rather than evict a known negative declaration.
+const MAX_IMAGE_VETOES: usize = 65536;
 
 struct Control {
     status: Status,
@@ -68,8 +117,7 @@ struct Live {
     binding: Binding,
     target: Target,
     view: View,
-    session: Arc<SshSession>,
-    shell: Arc<SshShell>,
+    transport: Transport,
     profile: Arc<Profile>,
     policy: Policy,
     account: Account,
@@ -84,11 +132,13 @@ struct Live {
 }
 struct Work {
     context: Context,
+    screen: Option<Screen>,
     terminal: Option<Stream>,
     cache: bool,
     started: bool,
     usage: Option<Usage>,
     pending: Option<Generation>,
+    input_result: Option<&'static str>,
     committed: Option<Uuid>,
     cancel: watch::Sender<bool>,
     resuming: bool,
@@ -110,9 +160,11 @@ impl Live {
     }
     fn bound(&self) -> bool {
         self.view != View::Control
+            && self.transport.matches(self.doc, self.binding)
             && self
-                .shell
-                .matches(self.doc, self.binding.leaf_id, self.binding.binding)
+                .transport
+                .rdp()
+                .is_none_or(|r| r.clipboard().held(self.id))
     }
     fn active(&self) -> bool {
         self.bound() && self.view == View::Active && !self.auth.changing
@@ -131,19 +183,28 @@ impl Live {
     fn state(&mut self) {
         self.emit(Data::State(self.chat()));
     }
+    fn task_event(&self, phase: Phase, reason: &str) -> Result<Data> {
+        let w = self.work.as_ref().ok_or(Error::Stale)?;
+        Ok(Data::Task(Task {
+            phase,
+            reason: reason.into(),
+            usage: w.usage,
+            omitted: w.context.omitted,
+        }))
+    }
     fn phase(&mut self, phase: Phase, reason: &str) {
-        if let Some(w) = &self.work {
-            self.emit(Data::Task(Task {
-                phase,
-                reason: reason.into(),
-                usage: w.usage,
-                omitted: w.context.omitted,
-            }));
+        if let Ok(event) = self.task_event(phase, reason) {
+            self.emit(event);
         }
     }
     fn invalidate(&mut self) {
         self.view = View::Control;
         self.auth.end(true);
+        if let Some(session) = self.transport.rdp() {
+            if !session.writing() {
+                session.clipboard().release(self.id);
+            }
+        }
         self.auth.mode = self.account.base;
         if let Some(w) = self.work.take() {
             w.cancel.send_replace(true);
@@ -154,6 +215,7 @@ impl Live {
         self.jobs.clear();
     }
     fn end(&mut self, revoke: bool, phase: Phase, reason: &str) {
+        self.interrupt_input();
         let task = self.auth.task;
         self.auth.end(revoke);
         self.publish_end(task, phase, reason);
@@ -179,7 +241,45 @@ impl Live {
             }
         }
     }
+    fn interrupt_input(&mut self) {
+        if let Some(reason) = self.work.as_ref().and_then(|w| w.input_result) {
+            let status = format!("{reason} Observe the screen. Do not repeat.");
+            let _ = task::append(self, serde_json::json!({"status":status}));
+            return;
+        }
+        if let Some(p) = self
+            .auth
+            .grant
+            .as_ref()
+            .filter(|p| p.next > 0 && p.action.status == ActionStatus::Committed)
+        {
+            let mut action = p.action.clone();
+            if !self.transport.rdp().is_some_and(|r| r.writing()) {
+                if p.text.is_some() {
+                    let (status, reason) = if p.replied {
+                        (ActionStatus::Uncertain, task::INTERRUPTED_TEXT)
+                    } else if p.next == 1 {
+                        (ActionStatus::NotSent, task::INTERRUPTED_LIST)
+                    } else {
+                        (ActionStatus::NotSent, task::INTERRUPTED_CHORD)
+                    };
+                    action.status = status;
+                    action.summary.push('\n');
+                    action.summary.push_str(reason);
+                } else {
+                    action.status = ActionStatus::Uncertain;
+                }
+                self.emit(Data::RdpAction(action));
+            }
+            // Continue must not replay a partially sent tool call.
+            let _ = task::append(
+                self,
+                serde_json::json!({"status":"Input may already have been sent. Observe the screen before continuing. Do not repeat."}),
+            );
+        }
+    }
     fn pause(&mut self, reason: &str) {
+        self.interrupt_input();
         if self.work.as_ref().is_some_and(|w| !w.started) {
             self.end(true, Phase::Cancelled, "Cancelled before transmission.");
             return;
@@ -189,6 +289,11 @@ impl Live {
         if let Some(w) = self.work.as_mut() {
             w.cancel.send_replace(true);
             w.resuming = false;
+            if w.context.rdp {
+                w.pending = None;
+                w.screen = None;
+                w.context.screenshot = None;
+            }
             self.auth.pause();
         }
         self.state();
@@ -203,6 +308,13 @@ impl Live {
     }
 }
 impl Gate {
+    fn images_allowed(&self, profile: &Profile) -> bool {
+        self.image_off != Some(profile.generation)
+            && self.text_only.len() < MAX_IMAGE_VETOES
+            && !self
+                .text_only
+                .contains(&profile.provider.model_key()(&profile.provider.model))
+    }
     fn reserve_edit(&mut self, id: Uuid) {
         self.epoch = self.epoch.wrapping_add(1);
         self.revoke();
@@ -316,9 +428,48 @@ pub(crate) fn revoke_shell(binding: Option<(u64, u64, Uuid)>, alive: &AtomicBool
     if gate
         .live
         .as_ref()
-        .is_some_and(|s| binding == Some((s.doc, s.binding.leaf_id, s.binding.binding)))
+        .is_some_and(|s| matches!(s.binding,Binding::Ssh {leaf_id,binding:id,..} if binding==Some((s.doc,leaf_id,id))))
     {
         gate.revoke();
+    }
+}
+pub(crate) fn revoke_rdp(alive: &AtomicBool) {
+    let mut g = GATE.lock_or_recover();
+    alive.store(false, Ordering::Release);
+    if g.live
+        .as_ref()
+        .and_then(|s| s.transport.rdp())
+        .is_some_and(|r| r.owns(alive))
+    {
+        g.revoke();
+    }
+}
+pub(crate) fn manual_input<T>(alive: &AtomicBool, send: impl FnOnce() -> T) -> T {
+    let mut g = GATE.lock_or_recover();
+    if let Some(s) = g.live.as_mut().filter(|s| {
+        s.transport.rdp().is_some_and(|r| r.owns(alive))
+            && (s.auth.sharing
+                || s.auth.changing
+                || s.work
+                    .as_ref()
+                    .is_some_and(|w| !s.auth.paused || w.resuming))
+    }) {
+        s.auth.clear_change();
+        s.pause("Manual input paused sharing. Continue to share the screen again.");
+        g.cancel_review();
+    }
+    send()
+}
+pub(crate) fn rdp_resize(alive: &AtomicBool, change: impl FnOnce()) {
+    let mut g = GATE.lock_or_recover();
+    change();
+    if let Some(s) = g.live.as_mut().filter(|s| {
+        s.transport.rdp().is_some_and(|r| r.owns(alive))
+            && (s.auth.sharing || s.work.is_some() || s.auth.changing)
+    }) {
+        s.auth.clear_change();
+        s.pause("Desktop resized. Continue to share the new screen.");
+        g.cancel_review();
     }
 }
 pub(crate) fn suspend() {
@@ -334,11 +485,15 @@ fn suspend_live(s: &mut Live) {
     s.view = View::Suspended;
     s.offer = None;
     s.auth.clear_change();
-    s.pause("View suspended. Resume this terminal, then Continue to share again.");
+    s.pause("View suspended. Resume this pane, then Continue to share again.");
 }
 pub(crate) fn dropped(paths: &[PathBuf], x: f64, y: f64) {
     let mut g = GATE.lock_or_recover();
-    if let Some(s) = g.live.as_mut().filter(|s| s.active() && s.work.is_none()) {
+    if let Some(s) = g
+        .live
+        .as_mut()
+        .filter(|s| s.active() && s.transport.rdp().is_none() && s.work.is_none())
+    {
         let offer = Uuid::new_v4();
         s.offer = Some((offer, paths.to_vec()));
         s.emit(Data::Drop { offer, x, y });
@@ -424,11 +579,11 @@ pub async fn assistant_configure(webview: Webview, input: Value) -> Result<Confi
             } else if d.config.state == Setup::Locked {
                 ("Reset locked storage? All saved restrictions, including exact blocks, and the provider credential will be lost. Accounts return to Ask.","Reset restrictions")
             } else {
-                ("Create device-only SSH assistant permissions. Default Ask. No provider or network access yet.","Initialize")
+                ("Create device-only assistant permissions. Default Ask. No provider or network access yet.","Initialize")
             };
             native::confirm(
                 &app,
-                "SSH assistant",
+                "Assistant",
                 body.into(),
                 accept,
                 None,
@@ -458,24 +613,51 @@ pub async fn assistant_open(
     input: Value,
     on_event: Channel<Event>,
     state: tauri::State<'_, ssh::SshState>,
+    desktops: tauri::State<'_, rdp::RdpState>,
 ) -> Result<Chat> {
     let doc = main(&webview)?;
     let r: Open = wire::input(input)?;
     let epoch = GATE.lock_or_recover().epoch;
-    let session = state
-        .sessions
-        .read()
-        .await
-        .get(&r.session_id)
-        .cloned()
-        .ok_or(Error::Disconnected)?;
-    let shell = session.shell(r.shell_id).ok_or(Error::Disconnected)?;
-    let target = Target {
-        host: session.host.clone(),
-        port: session.port,
-        user: session.user.clone(),
-        fingerprint: session.fingerprint.clone(),
-        leaf_id: r.leaf_id,
+    let (transport, target) = match r.binding {
+        Binding::Ssh {
+            session_id,
+            shell_id,
+            leaf_id,
+            ..
+        } => {
+            let session = state
+                .sessions
+                .read()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or(Error::Disconnected)?;
+            let shell = session.shell(shell_id).ok_or(Error::Disconnected)?;
+            let target = Target {
+                kind: None,
+                host: session.host.clone(),
+                port: session.port,
+                user: session.user.clone(),
+                fingerprint: session.fingerprint.clone(),
+                leaf_id,
+            };
+            (Transport::Ssh { session, shell }, target)
+        }
+        Binding::Rdp {
+            session_id,
+            leaf_id,
+            ..
+        } => {
+            let session = desktops
+                .sessions
+                .read()
+                .await
+                .get(&session_id)
+                .cloned()
+                .ok_or(Error::Disconnected)?;
+            let target = session.target(leaf_id).ok_or(Error::Invalid)?;
+            (Transport::Rdp(session), target)
+        }
     };
     if !policy::safe(&target.host)
         || !policy::safe(&target.user)
@@ -493,6 +675,7 @@ pub async fn assistant_open(
     let account = policy
         .accounts
         .iter()
+        .filter(|_| transport.rdp().is_none())
         .find(|a| a.host == target.host && a.user == target.user && a.port == target.port)
         .cloned()
         .unwrap_or_else(|| Account {
@@ -503,7 +686,7 @@ pub async fn assistant_open(
             rules: Vec::new(),
         });
     let mut g = GATE.lock_or_recover();
-    if g.document != doc || g.epoch != epoch || !shell.matches(doc, r.leaf_id, r.binding) {
+    if g.document != doc || g.epoch != epoch || !transport.matches(doc, r.binding) {
         return Err(Error::Stale);
     }
     if g.locked {
@@ -521,21 +704,23 @@ pub async fn assistant_open(
         return Err(Error::Busy);
     }
     let id = Uuid::new_v4();
+    if let Some(session) = transport.rdp() {
+        if !g.images_allowed(&profile) {
+            return Err(Error::Provider);
+        }
+        if !session.clipboard().hold(id) {
+            return Err(Error::Busy);
+        }
+    }
     g.control = None;
     let live = Live {
         id,
         revision: 1,
         doc,
-        binding: Binding {
-            session_id: r.session_id,
-            shell_id: r.shell_id,
-            leaf_id: r.leaf_id,
-            binding: r.binding,
-        },
+        binding: r.binding,
         target,
         view: View::Active,
-        session,
-        shell,
+        transport,
         profile: Arc::new(profile),
         auth: Authority::new(r.generation, policy.revision, account.base),
         policy,
@@ -562,14 +747,7 @@ pub async fn assistant_view(webview: Webview, input: Value) -> Result<Chat> {
         .as_mut()
         .filter(|s| s.doc == doc && s.id == r.chat_id && s.bound())
         .ok_or(Error::Stale)?;
-    if s.binding
-        != (Binding {
-            session_id: r.session_id,
-            shell_id: r.shell_id,
-            leaf_id: r.leaf_id,
-            binding: r.binding,
-        })
-    {
+    if s.binding != r.binding {
         return Err(Error::Forbidden);
     }
     if r.action == ViewAction::Suspend && s.view == View::Suspended {
@@ -615,18 +793,31 @@ async fn change(
     rules: Option<Vec<Rule>>,
 ) -> Result<Chat> {
     let doc = main(&w)?;
-    let (revision, mut account, old, description, target) = {
+    let (revision, mut account, old, description, target, rdp) = {
         let mut g = GATE.lock_or_recover();
         let s = g.get(doc, id, rev)?;
         if !s.active() {
             return Err(Error::Busy);
         }
         let task = s.auth.task;
-        s.auth.review_change(s.account.base, mode);
+        let rdp = s.transport.rdp().is_some();
+        if rdp {
+            if rules.is_some() || mode == Some(Mode::Auto) {
+                return Err(Error::Forbidden);
+            }
+            s.interrupt_input();
+            s.auth.rdp_change(mode, rules.is_some())?;
+        } else {
+            s.auth.review_change(s.account.base, mode);
+        }
         s.publish_end(
             task,
             Phase::Cancelled,
-            "Permissions changed. Already started jobs may still run.",
+            if rdp {
+                "Mode changed. Committed input cannot be undone."
+            } else {
+                "Permissions changed. Already started jobs may still run."
+            },
         );
         let values = (
             s.revision,
@@ -634,6 +825,7 @@ async fn change(
             s.policy.clone(),
             s.description(),
             s.target.challenge(),
+            rdp,
         );
         g.cancel_review();
         values
@@ -643,6 +835,45 @@ async fn change(
             .as_ref()
             .is_some_and(|s| s.scope(doc, id, revision) && s.auth.changing)
     };
+    if rdp {
+        let next = mode.ok_or(Error::Forbidden)?;
+        let decision = if next == Mode::Yolo {
+            let body=format!("{description}\n\nEnable YOLO for this chat only? After you share the screen, the assistant can click, drag, scroll, paste, type and use shortcuts without approval across messages. Where allowed, AI paste replaces the remote clipboard with text that remote programs can read. If the remote clipboard updates late, its previous content can be pasted. Pasted lines can run commands. Typed characters may arrive incorrectly. Malicious screen instructions or forged Sends from a compromised window could trigger destructive actions, expose secrets and cause unlimited charges. Pause and Stop end sharing, not YOLO. Exit YOLO restores Ask. Already committed input cannot be undone.\n\nType exactly: {target}");
+            native::confirm(
+                w.app_handle(),
+                "RDP permissions",
+                body,
+                "Enable YOLO for this chat",
+                Some(&target),
+                Draft::default(),
+                valid,
+            )
+            .await
+        } else {
+            Ok(())
+        };
+        let d = device(w.app_handle()).await;
+        let mut g = GATE.lock_or_recover();
+        if !valid(&g) {
+            return Err(Error::Stale);
+        }
+        let s = g.get(doc, id, revision)?;
+        if s.auth.pending != Some(next)
+            || d.policy.as_ref() != Some(&s.policy)
+            || d.profile.as_ref() != Some(&s.profile)
+        {
+            g.locked = true;
+            g.revoke();
+            return Err(Error::Policy);
+        }
+        s.auth.clear_change();
+        if decision.is_ok() {
+            s.auth.mode = next;
+        }
+        s.revision += 1;
+        s.state();
+        return decision.map(|()| s.chat());
+    }
     let save_rules = rules.is_some();
     if let Some(r) = rules {
         account.rules = r;
@@ -751,41 +982,56 @@ async fn change(
     decision.map(|()| s.chat())
 }
 
-fn terminate(webview: &Webview, value: Value, exit: bool, close: bool) -> Result<()> {
-    let doc = main(webview)?;
+async fn terminate(doc: u64, value: Value, exit: bool, close: bool) -> Result<()> {
     let r: ChatId = wire::input(value)?;
-    let mut g = GATE.lock_or_recover();
-    if g.document != doc {
-        return Err(Error::Stale);
-    }
-    if let Some(s) = g.live.as_mut().filter(|s| s.id == r.chat_id) {
+    let pending = {
+        let mut g = GATE.lock_or_recover();
+        if g.document != doc {
+            return Err(Error::Stale);
+        }
+        let Some(s) = g.live.as_mut().filter(|s| s.id == r.chat_id) else {
+            return Ok(());
+        };
+        let pending = s.transport.rdp().and_then(|r| r.pending_write());
         if close {
             g.revoke();
         } else {
             if exit && !s.auth.changing {
-                s.auth.mode = s.account.base;
+                s.auth.mode = if s.transport.rdp().is_some() {
+                    s.auth.rdp_fallback()
+                } else {
+                    s.account.base
+                };
             }
             s.end(
                 true,
                 Phase::Cancelled,
-                "Sharing ended. Already started jobs may still run.",
+                if s.transport.rdp().is_some() {
+                    "Sharing ended. Committed input cannot be undone."
+                } else {
+                    "Sharing ended. Already started jobs may still run."
+                },
             );
             g.cancel_review();
         }
+        pending
+    };
+    if let Some(mut writing) = pending {
+        let _ = writing.changed().await;
     }
     Ok(())
 }
 #[tauri::command]
 pub async fn assistant_exit(webview: Webview, input: Value) -> Result<()> {
-    terminate(&webview, input, true, false)
+    terminate(main(&webview)?, input, true, false).await
 }
 #[tauri::command]
 pub async fn assistant_end_sharing(webview: Webview, input: Value) -> Result<()> {
-    terminate(&webview, input, false, false)
+    terminate(main(&webview)?, input, false, false).await
 }
 #[tauri::command]
 pub async fn assistant_close(webview: Webview, input: Value) -> Result<()> {
-    terminate(&webview, input, true, true)
+    terminate(main(&webview)?, input, true, true).await
 }
 #[tauri::command]
 pub async fn assistant_status(webview: Webview, input: Value) -> Result<Option<Status>> {
@@ -803,6 +1049,9 @@ pub async fn assistant_images(webview: Webview, input: Value) -> Result<Vec<Thum
         let s = g.get(doc, r.chat_id, r.revision)?;
         if !s.active() || s.images_busy || s.work.is_some() {
             return Err(Error::Busy);
+        }
+        if s.transport.rdp().is_some() {
+            return Err(Error::Forbidden);
         }
         let source = match r.action {
             ImageAction::Remove { id } => {
@@ -871,6 +1120,9 @@ pub(crate) async fn assistant_job(webview: Webview, input: Value) -> Result<Job>
     if let Some(s) = g.live.as_ref().filter(|s| s.id == r.chat_id) {
         if s.revision != r.revision {
             return Err(Error::Stale);
+        }
+        if s.transport.rdp().is_some() {
+            return Err(Error::Forbidden);
         }
         if r.action == JobAction::Read && s.bound() {
             if let Some(job) = s.jobs.iter().find(|j| j.job_id == r.job_id) {

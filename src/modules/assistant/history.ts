@@ -1,7 +1,12 @@
-import type { Call, Job } from "./bridge";
+import type { Call, Job, RdpAction } from "./bridge";
 
 export type Card =
-  { user: string } | { text: string } | { suggest: string } | { call: Call } | { job: Job };
+  | { user: string }
+  | { text: string }
+  | { suggest: string }
+  | { call: Call }
+  | { job: Job }
+  | { rdpAction: RdpAction };
 export type History = { history: Card[]; bytes: number; trimmed: number };
 const encoder = new TextEncoder();
 const size = (card: Card) => encoder.encode(JSON.stringify(card)).length + 1;
@@ -31,13 +36,19 @@ export function append(state: History, card: Card): History {
     );
     if (index >= 0) bytes -= size(history.splice(index, 1)[0]);
   }
+  // A write can settle after the next message. Keep it under the original objective.
+  const action = "rdpAction" in card ? card.rdpAction : null;
+  const index = action
+    ? history.findIndex((c) => "rdpAction" in c && c.rdpAction.id === action.id)
+    : -1;
   const add = (c: Card) => {
     const n = size(c);
     if (n >= limit) {
       trimmed++;
       return;
     }
-    history.push(c);
+    if (index < 0) history.push(c);
+    else bytes -= size(history.splice(index, 1, c)[0]);
     bytes += n;
   };
   if ("text" in card) {

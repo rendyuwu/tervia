@@ -1,5 +1,7 @@
 import type { AssistantError, Drop, Provider, Target, Task } from "./bridge";
 
+export const modeNames = { read: "Read", ask: "Ask", auto: "Auto", yolo: "YOLO" };
+
 export const messages: Record<AssistantError["code"], string> = {
   invalid: "Invalid input. Check the fields and try again.",
   forbidden: "This action is not permitted here.",
@@ -9,7 +11,7 @@ export const messages: Record<AssistantError["code"], string> = {
   stale: "The chat or its permissions changed. Check the current state before trying again.",
   busy: "Another action is in progress.",
   denied: "Permission denied.",
-  disconnected: "SSH disconnected. Start a new chat after reconnecting.",
+  disconnected: "Disconnected. Start a new chat after reconnecting.",
   capacity: "Not enough capacity. Check active jobs or reduce image sizes.",
   exec: "Remote execution failed. Check the host before repeating any action.",
   unknownJob: "Job unavailable. Check the original host.",
