@@ -297,6 +297,30 @@ the same change that lifts it.
   never inside them. `src/modules/sync/scheduler.ts` (`runPull`,
   `runPush`, `config.enabled`). Changes when: a second caller of those
   commands appears outside `scheduler.ts`.
+- **A Save in the sync settings waits for the running sync.** So does turning
+  sync off. Until it is done, the running sync can still send with the old
+  settings, including a private key body. With a server that does not answer
+  the wait can take 30 seconds or longer. `src/modules/sync/slot.ts`
+  (`syncSlot`). Changes when: a running sync can be cancelled.
+- **A Save that is cut off halfway leaves sync off.** It writes "off" first and
+  the new settings last, because the stored login and address may not belong
+  together in between. If the first write fails, or the window closes while the
+  Save still waits, the earlier settings stay in use. A failure is shown, but a
+  crash during the Save is not. Saving again with blank login fields uses the
+  login that is stored. `src/modules/sync/slot.ts` (`saveSync`). Changes when:
+  the login and the address are stored in one write.
+- **Every Save is followed by a full comparison.** The next pull with sync on
+  downloads and compares all records, also when nothing was changed, and edits
+  are uploaded only after a pull has worked. With "Carry private key bodies"
+  off it leaves the SSH assistant provider out. `src/modules/sync/store.ts` (`replaceConfig`),
+  `src/modules/sync/scheduler.ts` (`runPush`). Changes when: a Save keeps the
+  marks of edits that were made while it ran.
+- **On macOS with a WebKit older than Safari 15.4, a Save does not wait.** That
+  version has no Web Locks, so a sync that runs during a Save can use a mix of
+  old and new settings. An edit made at the moment of a Save can stay on this
+  device until that record is edited again or the settings are saved again.
+  `src/modules/sync/slot.ts` (`syncSlot`, `syncFileTurn`). Changes when: the
+  minimum macOS version rises.
 - **A retired device's published tombstones are never pruned.** The
   prune removes a remote tombstone only when THIS device published it, so
   a wiped or reinstalled device's tombstones stay forever (small,

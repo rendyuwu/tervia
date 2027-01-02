@@ -34,6 +34,7 @@ import {
 import { vaultKeyFactsFrom, type KeyInspectResult } from "@/modules/vault/keyInspect";
 
 import { landingOf, recordEnvelope, tombstoneEnvelope } from "./envelope";
+import type { SyncSlot } from "./slot";
 import type { SyncSettingsStore } from "./store";
 import {
   etagSlot,
@@ -154,6 +155,11 @@ export type SchedulerIo = SyncKeyBodies & {
    * derivation and no network unless the configuration actually moved.
    */
   openSession?: (config: SyncConfig) => Promise<void>;
+  /** Taken by every pass, so no settings change runs beside it. Without one a
+   *  pass runs at once. */
+  slot?: SyncSlot;
+  /** Sync has started to fail. Called again only after a pass that worked. */
+  onFailed?: () => void;
   stores: SyncStores;
   now?: () => number;
   /** Injected so a check can fire the debounce without waiting five real
@@ -222,6 +228,8 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    *  rather than written at once, because the pull's own status write comes
    *  after and would put a `null` over it. */
   let applyError: string | null = null;
+  /** Whether the last pass that did something failed. */
+  let failing = false;
 
   /**
    * The private key body one outbound key record carries, or nothing.
@@ -581,13 +589,13 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
     return report.failed;
   }
 
-  async function runPull(): Promise<void> {
+  async function runPull(): Promise<string | null | undefined> {
     // FRESH FROM DISK, not from a cache this webview filled at launch. The
     // settings window is the other writer of that file and nothing broadcasts a
     // change event for it - `SyncSettingsStore` drops its cache on every call
     // for that reason, so nothing is needed here beyond reading it each pass.
     const config = await io.settings.readConfig();
-    if (config.enabled !== true) return;
+    if (config.enabled !== true) return undefined;
     // Stamped here as well as in `onFocus`, so a pull from any other entry
     // point also costs the rate limit rather than leaving the next focus free
     // to start a second one on top of it.
@@ -698,7 +706,9 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
     // in place is the honest reading - they are the last thing this device
     // actually learned - and stamping a fresh `lastPullAt` over them would say
     // the opposite.
-    await writeStatus({ ...found, lastError: error ?? pushError });
+    const lastError = error ?? pushError ?? null;
+    await writeStatus({ ...found, lastError });
+    return lastError;
   }
 
   /**
@@ -706,9 +716,12 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    *
    * Returns what to report, so the caller writes status ONCE: a pull ends by
    * calling this, and a second status write here would put its own `null` over
-   * the error the pull just recorded.
+   * the error the pull just recorded. `undefined` when there was nothing to do.
+   *
+   * `reconciled` is whether the pull that calls this worked, and absent for a
+   * push of its own.
    */
-  async function runPush(allowAssistant = true): Promise<string | null> {
+  async function runPush(reconciled?: boolean): Promise<string | null | undefined> {
     // EVERYTHING THAT TOUCHES THE SET IS INSIDE THE TRY, including the write
     // that records the removal. The removal happens in memory first, so a
     // throw between it and the write would leave those slots gone from memory
@@ -723,6 +736,13 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       // for that reason, so nothing is needed here beyond reading it each pass.
       const config = await io.settings.readConfig();
       await hydrate();
+      // AN EMPTY MAP MEANS THAT NOTHING WAS COMPARED WITH THIS REMOTE YET, so an
+      // upload could replace a newer copy without anyone noticing. The pull
+      // compares first and flushes at its end. If it fails, the marks wait.
+      if (config.enabled === true && dirty.size > 0 && reconciled !== true) {
+        const compared = Object.keys(await io.settings.readEtags()).length > 0;
+        if (!compared) return reconciled === undefined ? runPull() : undefined;
+      }
       // SNAPSHOT AND REMOVE WITH NO AWAIT BETWEEN THEM. `hydrate` has already
       // folded what was on disk into this set, so there is no second read here
       // - and that is the point: a read at this line would spread `dirty`
@@ -730,7 +750,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       // flight would land in neither the snapshot nor the set afterwards. Gone
       // from memory and disk both, with no error and a pending count of zero.
       for (const slot of dirty) {
-        if (slot !== ASSISTANT_SLOT || allowAssistant) taken.add(slot);
+        if (slot !== ASSISTANT_SLOT || reconciled !== false) taken.add(slot);
       }
       for (const slot of taken) dirty.delete(slot);
       if (config.carrySecrets !== true) taken.delete(ASSISTANT_SLOT);
@@ -738,7 +758,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       // describe an inventory the remote has never seen, and the pull that
       // follows enabling it publishes the whole of it anyway.
       await persistDirty();
-      if (config.enabled !== true || taken.size === 0) return null;
+      if (config.enabled !== true || taken.size === 0) return undefined;
       // A push can be the FIRST thing a session does - a pull that returned
       // early, then an edit - so it opens the session too rather than assuming
       // the pull already did.
@@ -758,6 +778,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       await writeStatus({
         lastPushAt: now(),
         pending: Math.max(0, status.pending - (taken.size - failed.length)),
+        ...(failed.length > 0 ? { lastError: failed[0].reason } : {}),
       });
       return failed[0]?.reason ?? null;
     } catch (e) {
@@ -787,14 +808,22 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    *
    * Queued rather than dropped: a push carries edits, and discarding one would
    * lose them until the next mutation.
+   *
+   * The slot is taken here, before `op` reads anything, so a pass that waited
+   * for a settings change reads what that change stored.
    */
-  function serialize(op: () => Promise<unknown>): Promise<void> {
+  function serialize(op: () => Promise<string | null | undefined>): Promise<void> {
+    const pass = () => (io.slot ? io.slot(() => op()) : op());
     // NOTHING THAT COMES OUT OF HERE REJECTS. Every caller is `void
     // serialize(...)` or a fire-and-forget event handler, and the store file
     // being unwritable would otherwise surface as an unhandled rejection with
     // no owner - on a background path that is allowed to fail.
-    const next = (running ?? Promise.resolve()).then(op, op).then(
-      () => {},
+    const next = (running ?? Promise.resolve()).then(pass, pass).then(
+      (error) => {
+        if (error === undefined) return;
+        if (error !== null && !failing) io.onFailed?.();
+        failing = error !== null;
+      },
       (e: unknown) => {
         console.error("sync: a pass failed", e);
       },
@@ -842,8 +871,8 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
 
   /** The dirty set, written where a quit can no longer take it.
    *
-   *  `[...dirty]` is read at the moment of the write rather than snapshotted by
-   *  the caller, so two writers racing both write current state. */
+   *  `[...dirty]` is read when the write is asked for rather than snapshotted
+   *  by the caller, and writes land in that order, so the last one is current. */
   async function persistDirty(): Promise<void> {
     await hydrate();
     await io.settings.writeDirty([...dirty]);
