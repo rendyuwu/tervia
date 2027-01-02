@@ -213,6 +213,8 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    *  sync store file on every change - see `markDirty` for why in memory alone
    *  loses an edit. */
   const dirty = new Set<string>();
+  // A second edit of an already dirty slot must outlive the pull's snapshot.
+  let edited: Set<string> | null = null;
   let pending: unknown = null;
   /** The pass in flight, so a second entry point queues behind it rather than
    *  interleaving two read-modify-writes of the etag map. */
@@ -415,15 +417,24 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
    */
   async function apply(sorted: Sorted): Promise<RemoteLandingRefusal[]> {
     const refusals: RemoteLandingRefusal[] = [];
+    // Recheck at each store boundary: a previous landing or stop can take time.
+    const current = (kind: string) => (landing: RemoteLanding<unknown>) =>
+      !edited?.has(etagSlot(kind, landing.deleted ? landing.tombstone.id : landing.id));
+    sorted.identities = sorted.identities.filter(current(IDENTITY_TOMBSTONE_KIND));
+    sorted.keys = sorted.keys.filter(current(KEY_TOMBSTONE_KIND));
     if (sorted.identities.length > 0 || sorted.keys.length > 0) {
       refusals.push(...(await io.stores.vault.applyRemote(sorted.identities, sorted.keys)));
     }
+    sorted.hosts = sorted.hosts.filter(current(HOST_TOMBSTONE_KIND));
+    sorted.groups = sorted.groups.filter(current(GROUP_TOMBSTONE_KIND));
     if (sorted.hosts.length > 0 || sorted.groups.length > 0) {
       refusals.push(...(await io.stores.hosts.applyRemote(sorted.hosts, sorted.groups)));
     }
-    if (sorted.rules.length > 0) {
-      await release(sorted.rules);
-      refusals.push(...(await io.stores.forwards.applyRemote(sorted.rules)));
+    const rules = sorted.rules.filter(current(RULE_TOMBSTONE_KIND));
+    if (rules.length > 0) {
+      await release(rules);
+      const remaining = rules.filter(current(RULE_TOMBSTONE_KIND));
+      if (remaining.length > 0) refusals.push(...(await io.stores.forwards.applyRemote(remaining)));
     }
     return refusals;
   }
@@ -620,6 +631,7 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
     let assistantTaken = false;
     try {
       await io.openSession?.(config);
+      edited = new Set();
       const [envelopes, etags] = await Promise.all([
         localEnvelopes(config),
         io.settings.readEtags(),
@@ -653,29 +665,44 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
       for (const [slot, etag] of Object.entries(report.etags)) {
         if (!refused.has(slot)) next[slot] = etag;
       }
-      // WRITTEN AFTER THE APPLY RESOLVES. A crash between the two costs one
-      // redundant, idempotent re-apply; the other order costs the landing.
-      await io.settings.writeEtags(next);
 
       // What the reconcile found the remote is missing. A record the apply
       // refused is left out: this device does not hold what it would publish.
       const bySlot = new Map(envelopes.map((e) => [etagSlot(e.kind, e.id), e]));
       const owed: Envelope[] = [];
+      const republishing = new Set<string>();
+      const before = dirty.size;
       for (const record of report.records) {
         const slot = etagSlot(record.kind, record.id);
         if (refused.has(slot)) continue;
-        if (record.outcome === "merged" && record.republish) owed.push(record.envelope);
-        if (record.outcome === "localOnly" && !record.stale) {
+        if (record.outcome === "localOnly") {
           const mine = bySlot.get(slot);
-          if (mine) owed.push(mine);
+          if (!record.stale && mine) owed.push(mine);
+        } else if (record.outcome === "merged" && record.republish) {
+          owed.push(record.envelope);
+          republishing.add(slot);
+        } else if (!edited.has(slot)) {
+          // Sending the winner back with Carry off would strip its private key.
+          dirty.delete(slot);
         }
       }
+      // A restart must not skip the comparison but still flush the old edit.
+      if (dirty.size !== before) await persistDirty();
+      await io.settings.writeEtags(next);
+
       // The Rust-only slot goes through the dirty flush once, with fresh settings.
       const failed = await publish(owed, false);
       // A record the reconcile says the remote is missing and the push did not
       // place is still owed, so it goes back on the dirty set - which is
       // durable, so it also survives the window closing.
-      for (const failure of failed) dirty.add(etagSlot(failure.kind, failure.id));
+      for (const failure of failed) {
+        const slot = etagSlot(failure.kind, failure.id);
+        dirty.add(slot);
+        republishing.delete(slot);
+      }
+      for (const slot of republishing) {
+        if (!edited.has(slot)) dirty.delete(slot);
+      }
       found = {
         lastPullAt: now(),
         // COUNTED AFTER THE PUSH, not before: the remote is missing what the
@@ -695,6 +722,8 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
     } catch (e) {
       if (assistantTaken) dirty.add(ASSISTANT_SLOT);
       error = e instanceof Error ? e.message : String(e);
+    } finally {
+      edited = null;
     }
     // THE PULL IS ALSO THE FLUSH, and it runs BEFORE the one status write: a
     // dirty mark that survived the last quit has nothing else that would notice
@@ -892,7 +921,11 @@ export function createScheduler(io: SchedulerIo): SyncScheduler {
   return {
     markDirty(ids) {
       if (ids.length === 0) return;
-      for (const id of ids) dirty.add(etagSlot(id.kind, id.id));
+      for (const id of ids) {
+        const slot = etagSlot(id.kind, id.id);
+        dirty.add(slot);
+        if (slot !== ASSISTANT_SLOT) edited?.add(slot);
+      }
       // WRITTEN BEFORE THE DEBOUNCE, not after it. The debounce is five
       // seconds; quitting inside it used to lose the edit outright, because the
       // next pull etag-skips an unmoved remote object and skips this device's

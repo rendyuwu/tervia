@@ -134,7 +134,7 @@ import {
 } from "../src/modules/sync/types";
 import type { SecretsIo } from "../src/modules/vault/adapters";
 import type { KeyInspectResult } from "../src/modules/vault/keyInspect";
-import { createVaultStore } from "../src/modules/vault/store";
+import { createVaultStore, SECRET_ALREADY_STORED } from "../src/modules/vault/store";
 import {
   HOST_KEYRING_SERVICE,
   HOST_SSH_PASSWORD_FIELD,
@@ -332,6 +332,7 @@ function harness(
      *  passes to differ. Falls through to `pull` once the list is spent. */
     pulls?: PullReport[];
     push?: PushReport;
+    pushing?: Promise<void>;
     dirty?: string[];
     status?: SyncStatus;
     park?: boolean;
@@ -414,6 +415,7 @@ function harness(
     async push(envelopes, etags, includeAssistant) {
       calls.push++;
       pushed.push({ envelopes, etags, includeAssistant });
+      if (seed.pushing) await seed.pushing;
       if (failPush) throw new Error(failPush);
       if (!seed.push) return { etags: {}, failed: [] };
       return {
@@ -858,7 +860,8 @@ async function b10(): Promise<void> {
   // The refusal is the id disagreement, which is one of the five conditions
   // `landingRefusal` owns - and NOT a reference guard, which this path skips.
   const h = harness({
-    hosts: [host("h-1")],
+    hosts: [host("h-bad")],
+    dirty: ["host:h-bad", "host:h-good"],
     pull: {
       records: [
         {
@@ -877,6 +880,11 @@ async function b10(): Promise<void> {
   await h.scheduler.pullNow();
   await settle();
 
+  check(
+    "only the refused edit is still owed",
+    h.pushed[0]?.envelopes.map((e) => e.id),
+    ["h-bad"],
+  );
   check("the refused id is dropped and the applied one is kept", await h.settings.readEtags(), {
     "host:h-good": "e2",
   });
@@ -1001,10 +1009,11 @@ async function b13(): Promise<void> {
     pending: 0,
   };
 
-  const h = harness({ rules: [runningRule()], pull });
+  const h = harness({ rules: [runningRule()], dirty: ["rule:f-1"], pull });
   const before = trace.length;
   await h.scheduler.pullNow();
   await settle();
+  check("the landed delete is not sent back", h.calls.push, 0);
   check("the running forward is released", h.released, ["f-1"]);
   // ORDER IS THE PROPERTY. Dropping the record first releases nothing: the
   // record carries the host and both endpoints a stop needs to NAME the entry,
@@ -2835,6 +2844,138 @@ function d10(): void {
   );
 }
 
+async function settledKey(): Promise<void> {
+  console.log("\nA dirty key replaced by a newer remote key, Carry off");
+  const key = keyRecord({ name: "newer", hasPrivateKey: true, fingerprint: "SHA256:known" });
+  const secrets = { [KEY_PRIVATE_KEY_FIELD]: KEY_BODY };
+  for (const record of [
+    merged("key", key.id, key, { secrets, secretsChanged: true }),
+    remoteOnly("key", key.id, key, secrets),
+  ]) {
+    const h = harness({
+      vaultKeys:
+        record.outcome === "merged" ? [{ ...key, name: "older", updatedAt: REMOTE - 1 }] : [],
+      dirty: ["key:k-1"],
+      status: { ...EMPTY_SYNC_STATUS, pending: 1 },
+      pull: { ...reportOf([record]), etags: { "key:k-1": "new" } },
+    });
+    const write = h.settings.writeEtags;
+    h.settings.writeEtags = async (etags) => {
+      check("the stale mark is gone before recording the etag", h.settingsFile[SYNC_DIRTY_KEY], []);
+      await write(etags);
+    };
+    await h.scheduler.pullNow();
+    const [landed] = await h.vault.listKeys();
+    check("the winner landed", [landed?.name, landed?.updatedAt], ["newer", REMOTE]);
+    check(
+      "no bodyless replacement",
+      h.pushed.flatMap((p) => p.envelopes.map((e) => [e.id, !!e.secrets])),
+      [],
+    );
+    check("nothing waiting", (await h.status()).pending, 0);
+  }
+}
+
+async function editedDuringPull(): Promise<void> {
+  console.log("\nEdits while the pull waits supersede its landings");
+  const h = harness({
+    hosts: [host("a"), host("b"), host("h-1")],
+    rules: [runningRule()],
+    dirty: ["host:a"],
+    park: true,
+    pull: {
+      ...reportOf([merged("host", "a", host("a")), merged("host", "b", host("b")), droppedRule]),
+      etags: { "host:a": "seen" },
+    },
+  });
+  const pulling = h.scheduler.pullNow();
+  await settle();
+  check("the snapshot went first", h.calls.pull, 1);
+  await h.hosts.upsertHost(host("a", { name: "latest" }));
+  await h.hosts.deleteHost("b", () => {});
+  await h.forwards.upsertRule({ ...runningRule(), name: "keep" }, h.hosts.findHost);
+  h.release();
+  await pulling;
+  check("the rename stuck", (await h.hosts.findHost("a"))?.name, "latest");
+  check("the delete stuck", await h.hosts.findHost("b"), undefined);
+  check("the edited forward was not released", h.released, []);
+  check("the flush uses the observed etag", h.pushed[0]?.etags["host:a"], "seen");
+  check(
+    "the flush sends all three edits",
+    h.pushed.flatMap((p) =>
+      p.envelopes.map((e) => [e.id, e.deleted ? "deleted" : (e.record as Host).name]),
+    ),
+    [
+      ["a", "latest"],
+      ["f-1", "keep"],
+      ["b", "deleted"],
+    ],
+  );
+}
+
+async function republishedEdit(): Promise<void> {
+  console.log("\nOnly a fresh edit needs a second upload");
+  const mine = host("a", { name: "mine", updatedAt: REMOTE });
+  for (const edit of [false, true]) {
+    const pushing = gate();
+    const h = harness({
+      hosts: [mine],
+      dirty: ["host:a"],
+      pull: reportOf([merged("host", "a", mine, { changed: false, republish: true })]),
+      pushing: pushing.step(),
+      push: { etags: { "host:a": "placed" }, failed: [] },
+    });
+    const pulling = h.scheduler.pullNow();
+    await drain();
+    check("the winner is being sent", h.calls.push, 1);
+    if (edit) await h.hosts.upsertHost({ ...mine, name: "again" });
+    pushing.open();
+    await pulling;
+    check(
+      "the dirty mark only covers its own edit",
+      h.pushed.map((p) => (p.envelopes[0]?.record as Host)?.name),
+      edit ? ["mine", "again"] : ["mine"],
+    );
+    if (edit) check("the edit uses the new etag", h.pushed[1]?.etags["host:a"], "placed");
+  }
+
+  const corrected = harness({
+    pull: landsKey(keyRecord()),
+    readKeySecrets: async () => ({ [KEY_PRIVATE_KEY_FIELD]: KEY_BODY }),
+    inspectKey: async () => PARSED,
+    correctKey: async (key) => {
+      await corrected.vault.upsertKey(key, { privateKey: SECRET_ALREADY_STORED });
+    },
+  });
+  await corrected.scheduler.pullNow();
+  check(
+    "a correction is a new edit",
+    (corrected.pushed[0]?.envelopes[0]?.record as VaultKey)?.hasPrivateKey,
+    true,
+  );
+}
+
+async function failedApply(): Promise<void> {
+  const h = harness({
+    hosts: [host("a")],
+    dirty: ["host:a"],
+    pull: reportOf([merged("host", "a", host("a"))]),
+  });
+  h.hosts.applyRemote = async () => {
+    throw new Error("write failed");
+  };
+  h.failPush("offline");
+  await h.scheduler.pullNow();
+  check("the apply error is visible", (await h.status()).lastError, "write failed");
+  const relaunched = harness({ hosts: await h.hosts.listHosts(), dirty: await h.dirty() });
+  await relaunched.scheduler.pullNow();
+  check(
+    "the unsent edit survives restart and an etag skip",
+    relaunched.pushed[0]?.envelopes[0]?.id,
+    "a",
+  );
+}
+
 async function main(): Promise<void> {
   // Node 24 has Web Locks of its own, and they answer later than `settle` waits.
   // `twoWindows` brings the locks for the checks that are about them.
@@ -2882,6 +3023,10 @@ async function main(): Promise<void> {
   await c8();
   await c9();
   await c10();
+  await settledKey();
+  await editedDuringPull();
+  await republishedEdit();
+  await failedApply();
 
   // A pass that failed where no assertion could see it. Asserted last so the
   // group that produced it has already printed.
